@@ -4,7 +4,7 @@ using Nexus.Core.Settings;
 namespace Nexus.Core.Tests;
 
 /// <summary>
-/// Enforces the dependency rule of ADR 0001: the shared library knows neither game nor any UI, so both
+/// Enforces the dependency rule: the shared library knows neither game nor any UI, so both
 /// apps can build on it.
 /// </summary>
 public class ArchitectureTests

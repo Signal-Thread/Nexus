@@ -4,7 +4,7 @@ using Nexus.UI.Themes;
 namespace Nexus.UI.Tests;
 
 /// <summary>
-/// Enforces the dependency rule of ADR 0001 for the shared UI library: Avalonia and Nexus.Core are fine,
+/// Enforces the dependency rule for the shared UI library: Avalonia and Nexus.Core are fine,
 /// either game's code is not, so both apps can build on it.
 /// </summary>
 public class ArchitectureTests
@@ -75,7 +75,7 @@ public class ArchitectureTests
     internal static string RepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "EDNexus.slnx"))) dir = dir.Parent;
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Nexus.slnx"))) dir = dir.Parent;
         Assert.NotNull(dir);
         return dir!.FullName;
     }
