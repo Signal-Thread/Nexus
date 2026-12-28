@@ -1,0 +1,82 @@
+using System.Diagnostics;
+
+namespace Nexus.Core.Voice;
+
+/// <summary>
+/// Speaks with the Phonon model on this PC, through the <c>ptts</c> command line that <see cref="PhononPack"/>
+/// downloads. A process per callout keeps a crash in the native code out of the app, and the memory free in between.
+/// </summary>
+public sealed class PhononSpeechEngine(PhononPack pack) : ISpeechEngine
+{
+    // More threads don't make one short sentence noticeably faster, and the game wants the cores.
+    private const int Threads = 4;
+
+    /// <summary>The files it runs from.</summary>
+    public PhononPack Pack { get; } = pack;
+
+    /// <inheritdoc />
+    public bool IsReady => Pack.IsInstalled;
+
+    /// <inheritdoc />
+    public IReadOnlyList<string> Voices => Pack.Voices;
+
+    /// <inheritdoc />
+    public async Task<SpeechClip> SynthesizeAsync(string text, string? voice, CancellationToken ct)
+    {
+        if (!IsReady) throw new FileNotFoundException("The Phonon voices are not installed.");
+
+        var id = Guid.NewGuid().ToString("N");
+        var textFile = Path.Combine(Pack.WorkDirectory, id + ".txt");
+        var wavFile = Path.Combine(Pack.WorkDirectory, id + ".wav");
+        Directory.CreateDirectory(Pack.WorkDirectory);
+        try
+        {
+            // Through a file: text that starts with '-' would be read as an option.
+            await File.WriteAllTextAsync(textFile, text, ct).ConfigureAwait(false);
+            await RunAsync(textFile, wavFile, Pack.VoiceFile(voice), ct).ConfigureAwait(false);
+            return SpeechClip.FromWav(await File.ReadAllBytesAsync(wavFile, ct).ConfigureAwait(false));
+        }
+        finally
+        {
+            File.Delete(textFile);
+            File.Delete(wavFile);
+        }
+    }
+
+    private async Task RunAsync(string textFile, string wavFile, string? voiceFile, CancellationToken ct)
+    {
+        var start = new ProcessStartInfo(Pack.ProgramPath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            WorkingDirectory = Pack.WorkDirectory,
+        };
+        foreach (var arg in (string[])["--model", Pack.ModelDirectory, "--lang", "en", "--quant", "q8", "--device", "cpu",
+                     "--threads", Threads.ToString(System.Globalization.CultureInfo.InvariantCulture), "--file", textFile, "--output", wavFile])
+            start.ArgumentList.Add(arg);
+        if (voiceFile is not null)
+        {
+            start.ArgumentList.Add("--voice");
+            start.ArgumentList.Add(voiceFile);
+        }
+        start.Environment["HF_HUB_OFFLINE"] = "1"; // everything is on disk; it must never go online by itself
+        start.Environment["RUST_LOG"] = "error";   // its normal log repeats the text
+
+        using var process = Process.Start(start) ?? throw new IOException("ptts did not start.");
+        try
+        {
+            var errors = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            await errors.ConfigureAwait(false);
+            // Its error output can quote the text, so only the code goes in the message.
+            if (process.ExitCode != 0) throw new IOException($"ptts exited with code {process.ExitCode}.");
+        }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+    }
+}
