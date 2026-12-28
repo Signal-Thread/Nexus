@@ -19,6 +19,7 @@ public sealed class SapiVoice : IVoice, IDisposable
     private readonly object? _voice;
     private readonly List<string> _voiceNames = new();
     private readonly List<object> _voiceTokens = new();
+    private object? _defaultToken;
 
     public bool IsAvailable => _voice is not null;
     public IReadOnlyList<string> AvailableVoices => _voiceNames;
@@ -62,18 +63,23 @@ public sealed class SapiVoice : IVoice, IDisposable
             // Leave the voice list empty — the engine's default voice still speaks without one.
             Failures.Report("Voice: list voices", ex);
         }
+
+        try { _defaultToken = ((dynamic)_voice).Voice; }
+        catch (Exception ex) { Failures.Report("Voice: default voice", ex); /* the list above still works */ }
     }
 
     public void SetVoice(string? name)
     {
-        SelectedVoice = name;
-        if (_voice is null || string.IsNullOrEmpty(name)) return;
+        // Called before every callout: leave SAPI alone when nothing changes.
+        if (_voice is null || string.Equals(name, SelectedVoice, StringComparison.OrdinalIgnoreCase)) return;
         try
         {
             var index = _voiceNames.FindIndex(v => string.Equals(v, name, StringComparison.OrdinalIgnoreCase));
-            if (index < 0) return;
+            var token = index < 0 ? _defaultToken : _voiceTokens[index]; // no name, or a voice since uninstalled
+            if (token is null) return;
             dynamic voice = _voice;
-            voice.Voice = _voiceTokens[index];
+            voice.Voice = token;
+            SelectedVoice = name; // only now, so a change that failed is tried again
         }
         catch (Exception ex)
         {

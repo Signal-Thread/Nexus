@@ -1,12 +1,26 @@
-using System.Runtime.InteropServices;
+using Avalonia.Threading;
+using Nexus.Core;
 using Nexus.Core.Voice;
 
 namespace Nexus.UI.Services.Voice;
 
-/// <summary>Picks the right <see cref="IVoice"/> implementation for the current OS.</summary>
+/// <summary>Builds the <see cref="VoiceService"/> for the current OS.</summary>
 public static class VoiceFactory
 {
-    /// <summary>Windows gets SAPI text-to-speech; every other platform gets a no-op.</summary>
-    public static IVoice Create() =>
-        RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? new SapiVoice() : new NullVoice();
+    /// <summary>
+    /// Windows gets its own voices (SAPI) and Phonon; Linux only Phonon. Nothing is downloaded until the user asks
+    /// for it in the settings. Call it on the UI thread.
+    /// </summary>
+    public static VoiceService Create(AppIdentity identity)
+    {
+        IVoice system = OperatingSystem.IsWindows() ? new SapiVoice() : new NullVoice();
+        IClipPlayer player = OperatingSystem.IsWindows() ? new WaveOutPlayer() : new CommandLinePlayer();
+        var engines = new Dictionary<VoiceEngine, ISpeechEngine>
+        {
+            [VoiceEngine.Phonon] = new PhononSpeechEngine(new PhononPack(identity)),
+        };
+        // SAPI is a COM object of the thread that made it. Dispatcher.UIThread is looked up only when something is said:
+        // touching it earlier would set the dispatcher up before the app has.
+        return new VoiceService(system, engines, player, action => Dispatcher.UIThread.Post(action));
+    }
 }

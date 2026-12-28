@@ -1,0 +1,31 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Nexus.UI.Views.VoiceOptions">
+  <StackPanel Spacing="10">
+    <TextBlock x:Name="EngineLabel" Text="VOICE ENGINE" Foreground="{StaticResource Ink}" FontSize="12" />
+    <ComboBox x:Name="EngineCombo" HorizontalAlignment="Stretch" SelectionChanged="OnEngineChanged"
+              AutomationProperties.LabeledBy="{Binding #EngineLabel}" />
+    <TextBlock x:Name="EngineHint" Foreground="{StaticResource InkDim}" FontSize="12" TextWrapping="Wrap" />
+
+    <StackPanel x:Name="PhononPanel" Spacing="8" IsVisible="False">
+      <ProgressBar x:Name="DownloadProgress" Minimum="0" Maximum="1" IsVisible="False"
+                   AutomationProperties.Name="Voice download progress" />
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <Button x:Name="DownloadButton" Click="OnDownload" Padding="10,6" />
+        <Button x:Name="CancelButton" Content="Cancel" Click="OnCancelDownload" Padding="10,6" IsVisible="False" />
+        <Button x:Name="RemoveButton" Content="Delete the downloaded voices" Click="OnRemove" Padding="10,6" IsVisible="False" />
+      </StackPanel>
+    </StackPanel>
+
+    <TextBlock x:Name="VoiceLabel" Text="VOICE" Foreground="{StaticResource Ink}" FontSize="12" />
+    <ComboBox x:Name="VoiceCombo" HorizontalAlignment="Stretch" SelectionChanged="OnVoiceChanged"
+              AutomationProperties.LabeledBy="{Binding #VoiceLabel}" />
+    <TextBlock x:Name="VolumeLabel" Text="VOLUME" Foreground="{StaticResource Ink}" FontSize="12" />
+    <Slider x:Name="VolumeSlider" Minimum="0" Maximum="100" TickFrequency="10"
+            AutomationProperties.LabeledBy="{Binding #VolumeLabel}" />
+
+    <Button x:Name="TestButton" Content="Test voice" Click="OnTest" Padding="10" HorizontalAlignment="Left" />
+    <TextBlock x:Name="StatusLine" IsVisible="False" Foreground="{StaticResource Bad}" FontSize="12" TextWrapping="Wrap"
+               AutomationProperties.LiveSetting="Polite" />
+  </StackPanel>
+</UserControl>
