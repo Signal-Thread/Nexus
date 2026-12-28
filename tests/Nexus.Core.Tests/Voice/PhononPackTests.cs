@@ -74,6 +74,20 @@ public sealed class PhononPackTests : IDisposable
     }
 
     [Fact]
+    public async Task Removing_while_the_program_runs_leaves_everything_in_place()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows refuses to move a file that is in use.");
+        var pack = Pack(out _);
+        await pack.InstallAsync(null, TestContext.Current.CancellationToken);
+
+        using (File.Open(pack.ProgramPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.ThrowsAny<IOException>(pack.Remove);
+
+        Assert.True(pack.IsInstalled);
+        Assert.Equal("zoey's voice", File.ReadAllText(pack.VoiceFile("zoey")!));
+    }
+
+    [Fact]
     public void The_real_files_are_all_pinned()
     {
         Assert.NotEmpty(PhononFiles.Model);

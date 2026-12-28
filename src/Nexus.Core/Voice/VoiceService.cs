@@ -112,7 +112,9 @@ public sealed class VoiceService
 
             // Don't make every callout wait for an engine that failed a moment ago.
             var down = _system.IsAvailable && choice == _failedChoice && _clock.GetElapsedTime(_failedAt) < RetryAfter;
-            if (!down && choice.Engine != VoiceEngine.System)
+            // Not downloaded yet is the user's choice, shown in the settings: not a failure to report on every callout.
+            var ready = _engines.GetValueOrDefault(choice.Engine) is not { IsReady: false };
+            if (ready && !down && choice.Engine != VoiceEngine.System)
             {
                 try
                 {

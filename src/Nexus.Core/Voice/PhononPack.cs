@@ -133,8 +133,15 @@ public sealed class PhononPack
         }
     }
 
-    /// <summary>Delete the downloaded files.</summary>
-    public void Remove() => DeleteFolder(_root);
+    /// <summary>Delete the downloaded files. Fails without touching them while a callout is being made.</summary>
+    public void Remove()
+    {
+        // Renamed first: Windows refuses that while the program runs, and deleting would stop halfway through.
+        var removed = _root + ".removed";
+        DeleteFolder(removed);
+        if (Directory.Exists(_root)) Directory.Move(_root, removed);
+        DeleteFolder(removed);
+    }
 
     private async Task DownloadAsync(PackFile file, string path, Action<int> advance, CancellationToken ct)
     {

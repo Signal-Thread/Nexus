@@ -68,6 +68,17 @@ public class VoiceServiceTests
     }
 
     [Fact]
+    public void An_engine_that_is_not_installed_is_not_asked()
+    {
+        _phonon.IsReady = false;
+
+        Service().Speak("Fuel low");
+
+        Assert.Equal(("Fuel low", null, 50), Take(_system.Spoken));
+        Assert.Empty(_phonon.Asked);
+    }
+
+    [Fact]
     public void Without_a_system_voice_the_engine_is_tried_every_time()
     {
         _system.IsAvailable = false;
@@ -123,7 +134,7 @@ public class VoiceServiceTests
     {
         public ConcurrentQueue<(string Text, string? Voice)> Asked { get; } = [];
         public Exception? Failure { get; set; }
-        public bool IsReady => true;
+        public bool IsReady { get; set; } = true;
         public IReadOnlyList<string> Voices => ["Easton"];
 
         public Task<SpeechClip> SynthesizeAsync(string text, string? voice, CancellationToken ct)
