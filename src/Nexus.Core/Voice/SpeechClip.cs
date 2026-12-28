@@ -19,6 +19,20 @@ public sealed record SpeechClip(short[] Samples, int SampleRate)
         return volume == 100 ? this : this with { Samples = Array.ConvertAll(Samples, s => (short)(s * volume / 100)) };
     }
 
+    /// <summary>
+    /// The same speech with its loudest sample at 80% of full scale, about as loud as the Windows voices. Near silence is
+    /// raised four times at most, so noise stays noise.
+    /// </summary>
+    public SpeechClip Leveled()
+    {
+        const double target = 0.8 * short.MaxValue, maxGain = 4;
+        var peak = 0;
+        foreach (var s in Samples) peak = Math.Max(peak, Math.Abs((int)s));
+        if (peak == 0) return this;
+        var gain = Math.Min(target / peak, maxGain);
+        return this with { Samples = Array.ConvertAll(Samples, s => (short)(s * gain)) };
+    }
+
     /// <summary>The clip from floating-point samples in [-1, 1]; anything outside is clipped.</summary>
     public static SpeechClip FromFloats(ReadOnlySpan<float> samples, int sampleRate)
     {

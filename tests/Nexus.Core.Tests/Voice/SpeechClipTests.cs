@@ -25,6 +25,14 @@ public class SpeechClipTests
         Assert.Same(clip, clip.AtVolume(150));
     }
 
+    [Theory]
+    [InlineData(8000, 26213)]                     // a quiet voice comes up to 80%
+    [InlineData(short.MinValue, -26213)]          // a loud one comes down to it
+    [InlineData(100, 400)]                        // near silence is not blown up
+    [InlineData(0, 0)]
+    public void Leveling_makes_voices_equally_loud(short peak, short expected)
+        => Assert.Equal(expected, new SpeechClip([0, peak], 24000).Leveled().Samples[1]);
+
     [Fact]
     public void Loud_floats_are_clipped_not_wrapped()
         => Assert.Equal([short.MaxValue, -short.MaxValue], SpeechClip.FromFloats([1.5f, -1.5f], 24000).Samples);

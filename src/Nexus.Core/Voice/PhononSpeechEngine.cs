@@ -34,7 +34,8 @@ public sealed class PhononSpeechEngine(PhononPack pack) : ISpeechEngine
             // Through a file: text that starts with '-' would be read as an option.
             await File.WriteAllTextAsync(textFile, text, ct).ConfigureAwait(false);
             await RunAsync(textFile, wavFile, Pack.VoiceFile(voice), ct).ConfigureAwait(false);
-            return SpeechClip.FromWav(await File.ReadAllBytesAsync(wavFile, ct).ConfigureAwait(false));
+            // Its voices differ a lot in loudness, and most are far quieter than the Windows ones.
+            return SpeechClip.FromWav(await File.ReadAllBytesAsync(wavFile, ct).ConfigureAwait(false)).Leveled();
         }
         finally
         {
