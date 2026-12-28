@@ -48,7 +48,6 @@ public sealed class SapiVoice : IVoice, IDisposable
         try
         {
             dynamic voice = _voice;
-            _defaultToken = voice.Voice;
             var tokens = voice.GetVoices("", "");
             int count = tokens.Count;
             for (var i = 0; i < count; i++)
@@ -64,13 +63,15 @@ public sealed class SapiVoice : IVoice, IDisposable
             // Leave the voice list empty — the engine's default voice still speaks without one.
             Failures.Report("Voice: list voices", ex);
         }
+
+        try { _defaultToken = ((dynamic)_voice).Voice; }
+        catch (Exception ex) { Failures.Report("Voice: default voice", ex); /* the list above still works */ }
     }
 
     public void SetVoice(string? name)
     {
         // Called before every callout: leave SAPI alone when nothing changes.
         if (_voice is null || string.Equals(name, SelectedVoice, StringComparison.OrdinalIgnoreCase)) return;
-        SelectedVoice = name;
         try
         {
             var index = _voiceNames.FindIndex(v => string.Equals(v, name, StringComparison.OrdinalIgnoreCase));
@@ -78,6 +79,7 @@ public sealed class SapiVoice : IVoice, IDisposable
             if (token is null) return;
             dynamic voice = _voice;
             voice.Voice = token;
+            SelectedVoice = name; // only now, so a change that failed is tried again
         }
         catch (Exception ex)
         {

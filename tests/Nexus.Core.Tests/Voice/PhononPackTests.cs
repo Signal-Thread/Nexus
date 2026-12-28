@@ -12,6 +12,7 @@ public sealed class PhononPackTests : IDisposable
     private static readonly string Program = OperatingSystem.IsWindows() ? "ptts.exe" : "ptts";
     private readonly string _folder = Directory.CreateTempSubdirectory("nexus-voice-").FullName;
     private readonly Dictionary<string, byte[]> _served = [];
+    private volatile TaskCompletionSource? _gate;
 
     public void Dispose() => Directory.Delete(_folder, recursive: true);
 
@@ -74,6 +75,44 @@ public sealed class PhononPackTests : IDisposable
     }
 
     [Fact]
+    public void A_background_download_keeps_its_own_state()
+    {
+        var pack = Pack(out var zoey);
+        var good = _served[zoey.Url.AbsoluteUri];
+        _served.Remove(zoey.Url.AbsoluteUri);
+
+        pack.StartDownload();
+        Assert.True(SpinWait.SpinUntil(() => !pack.IsDownloading, TimeSpan.FromSeconds(10)));
+        Assert.NotNull(pack.DownloadError);
+        Assert.False(pack.IsInstalled);
+
+        _served[zoey.Url.AbsoluteUri] = good;
+        pack.StartDownload();
+        Assert.True(SpinWait.SpinUntil(() => !pack.IsDownloading, TimeSpan.FromSeconds(10)));
+        Assert.Null(pack.DownloadError);
+        Assert.Equal(1, pack.DownloadProgress);
+        Assert.True(pack.IsInstalled);
+    }
+
+    [Fact]
+    public async Task A_background_download_can_be_cancelled_and_started_again()
+    {
+        var pack = Pack(out _);
+        _gate = new TaskCompletionSource();
+
+        pack.StartDownload();
+        pack.StartDownload(); // a second window: joins the one that runs
+        Assert.True(pack.IsDownloading);
+        pack.CancelDownload();
+        Assert.True(SpinWait.SpinUntil(() => !pack.IsDownloading, TimeSpan.FromSeconds(10)));
+        Assert.Null(pack.DownloadError);
+
+        _gate = null;
+        await pack.InstallAsync(null, TestContext.Current.CancellationToken);
+        Assert.True(pack.IsInstalled);
+    }
+
+    [Fact]
     public async Task Removing_while_the_program_runs_leaves_everything_in_place()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows refuses to move a file that is in use.");
@@ -104,7 +143,7 @@ public sealed class PhononPackTests : IDisposable
     private PhononPack Pack(out PackFile zoey)
     {
         zoey = Serve("voices/Zoey.safetensors", Encoding.ASCII.GetBytes("zoey's voice"));
-        return new PhononPack(_folder, new HttpClient(new Server(_served)), Serve("runtime", Archive()),
+        return new PhononPack(_folder, new HttpClient(new Server(_served, () => _gate)), Serve("runtime", Archive()),
             [Serve("config.json", "{}"u8.ToArray()), zoey, Serve("voices/Abby.safetensors", "abby"u8.ToArray())]);
     }
 
@@ -133,12 +172,15 @@ public sealed class PhononPackTests : IDisposable
         return bytes.ToArray();
     }
 
-    private sealed class Server(Dictionary<string, byte[]> files) : HttpMessageHandler
+    private sealed class Server(Dictionary<string, byte[]> files, Func<TaskCompletionSource?> gate) : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => Task.FromResult(files.TryGetValue(request.RequestUri!.AbsoluteUri, out var content)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (gate() is { } closed) await closed.Task.WaitAsync(cancellationToken);
+            return files.TryGetValue(request.RequestUri!.AbsoluteUri, out var content)
                 ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(content) }
-                : new HttpResponseMessage(HttpStatusCode.NotFound));
+                : new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
     }
 
     private sealed class Immediate(Action<double> report) : IProgress<double>

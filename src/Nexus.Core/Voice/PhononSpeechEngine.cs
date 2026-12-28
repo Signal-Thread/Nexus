@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Nexus.Core.Telemetry;
 
 namespace Nexus.Core.Voice;
 
@@ -29,6 +30,7 @@ public sealed class PhononSpeechEngine(PhononPack pack) : ISpeechEngine
         var textFile = Path.Combine(Pack.WorkDirectory, id + ".txt");
         var wavFile = Path.Combine(Pack.WorkDirectory, id + ".wav");
         Directory.CreateDirectory(Pack.WorkDirectory);
+        DeleteLeftovers();
         try
         {
             // Through a file: text that starts with '-' would be read as an option.
@@ -39,9 +41,23 @@ public sealed class PhononSpeechEngine(PhononPack pack) : ISpeechEngine
         }
         finally
         {
-            File.Delete(textFile);
-            File.Delete(wavFile);
+            TryDelete(textFile);
+            TryDelete(wavFile);
         }
+    }
+
+    // What an app that closed mid-callout, or a locked file, left behind. Anything this old is no longer in use.
+    private void DeleteLeftovers()
+    {
+        foreach (var file in Directory.EnumerateFiles(Pack.WorkDirectory))
+            if (File.GetLastWriteTimeUtc(file) < DateTime.UtcNow - TimeSpan.FromMinutes(2)) TryDelete(file);
+    }
+
+    // The speech is what matters: a scanner holding its file open must not cost the callout.
+    private static void TryDelete(string file)
+    {
+        try { File.Delete(file); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Failures.Report("Voice: delete work file", ex); }
     }
 
     private async Task RunAsync(string textFile, string wavFile, string? voiceFile, CancellationToken ct)

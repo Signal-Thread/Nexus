@@ -61,9 +61,9 @@ public class VoiceServiceTests
         service.Speak("Fuel low");
         service.Speak("Shields down");
 
-        // In the system's default voice: "Easton" is not one of its names.
-        Assert.Equal(("Fuel low", null, 50), Take(_system.Spoken));
-        Assert.Equal(("Shields down", null, 50), Take(_system.Spoken));
+        // In the Windows voice the user had picked: "Easton" is not one of its names.
+        Assert.Equal(("Fuel low", "Zira", 50), Take(_system.Spoken));
+        Assert.Equal(("Shields down", "Zira", 50), Take(_system.Spoken));
         Assert.Single(_phonon.Asked);
     }
 
@@ -74,7 +74,7 @@ public class VoiceServiceTests
 
         Service().Speak("Fuel low");
 
-        Assert.Equal(("Fuel low", null, 50), Take(_system.Spoken));
+        Assert.Equal(("Fuel low", "Zira", 50), Take(_system.Spoken));
         Assert.Empty(_phonon.Asked);
     }
 

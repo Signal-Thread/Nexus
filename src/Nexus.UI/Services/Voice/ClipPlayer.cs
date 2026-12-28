@@ -131,7 +131,18 @@ public sealed class WaveOutPlayer : IClipPlayer
 /// <summary>Plays speech on Linux through PulseAudio's or ALSA's own player, whichever is installed.</summary>
 public sealed class CommandLinePlayer : IClipPlayer
 {
-    private static readonly string[] Players = ["paplay", "aplay"];
+    private readonly string[] _players;
+    private readonly TimeSpan _overrun;
+
+    /// <summary>Plays with whichever of the two is installed.</summary>
+    public CommandLinePlayer() : this(["paplay", "aplay"], TimeSpan.FromSeconds(5)) { }
+
+    /// <summary>Test seam: other programs, and how much longer than the clip one may take.</summary>
+    internal CommandLinePlayer(string[] players, TimeSpan overrun)
+    {
+        _players = players;
+        _overrun = overrun;
+    }
 
     /// <inheritdoc />
     public bool IsAvailable => OperatingSystem.IsLinux();
@@ -140,25 +151,32 @@ public sealed class CommandLinePlayer : IClipPlayer
     public async Task PlayAsync(SpeechClip clip, CancellationToken ct)
     {
         using var process = Start(clip.SampleRate);
-        try
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(clip.Duration + _overrun);
+        // Killing it also ends a write that waits for a player that has stopped reading.
+        await using (limit.Token.Register(process.Kill).ConfigureAwait(false))
         {
-            await process.StandardInput.BaseStream.WriteAsync(MemoryMarshal.AsBytes(clip.Samples.AsSpan()).ToArray(), ct).ConfigureAwait(false);
-            process.StandardInput.Close();
-            await process.WaitForExitAsync(ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            process.Kill();
-            throw;
+            try
+            {
+                await process.StandardInput.BaseStream.WriteAsync(MemoryMarshal.AsBytes(clip.Samples.AsSpan()).ToArray(), limit.Token).ConfigureAwait(false);
+                process.StandardInput.Close();
+                await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (limit.IsCancellationRequested) throw new TimeoutException("The audio player stopped playing.", ex);
+                throw;
+            }
         }
         if (process.ExitCode != 0) throw new IOException($"The audio player exited with code {process.ExitCode}.");
     }
 
-    private static Process Start(int sampleRate)
+    private Process Start(int sampleRate)
     {
-        foreach (var player in Players)
+        foreach (var player in _players)
         {
-            string[] args = player == "paplay"
+            string[] args = Path.GetFileName(player) != "aplay"
                 ? ["--raw", "--format=s16le", "--channels=1", $"--rate={sampleRate}"]
                 : ["-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", $"{sampleRate}"];
             try

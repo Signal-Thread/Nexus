@@ -1,5 +1,7 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using Nexus.Core.Settings;
 using Nexus.Core.Telemetry;
 using Nexus.Core.Voice;
@@ -18,7 +20,6 @@ public partial class VoiceOptions : UserControl
     private VoiceService? _voice;
     private string _sample = "";
     private bool _loading;
-    private CancellationTokenSource? _download;
 
     /// <summary>One line of the engine list.</summary>
     private sealed record EngineItem(VoiceEngine Engine, string Name)
@@ -72,21 +73,24 @@ public partial class VoiceOptions : UserControl
     {
         if (_voice is null) return;
         var pack = _voice.Phonon;
+        var installed = pack is { IsInstalled: true };
+        var downloading = pack is { IsDownloading: true };
         EngineHint.Text = Choice.Engine switch
         {
             VoiceEngine.Phonon when pack is { IsSupported: false } => "Phonon does not run on this PC: it needs a processor with AVX2.",
-            VoiceEngine.Phonon => "Natural English voices from Gradium that run on this PC. Nothing you hear is sent anywhere. "
-                + "They need one download from GitHub and Hugging Face. " + FallbackNote("until then"),
+            VoiceEngine.Phonon => "Natural English voices from Gradium that run on this PC. Nothing you hear is sent anywhere."
+                + (installed ? "" : " They need one download from GitHub and Hugging Face. " + FallbackNote("until then")),
             _ when _voice.IsSupported(VoiceEngine.System) => "The voices installed in Windows. They work offline.",
             _ => "There is no built-in voice on this system. Pick another engine to hear callouts.",
         };
 
-        var installed = pack is { IsInstalled: true };
         PhononPanel.IsVisible = Choice.Engine == VoiceEngine.Phonon && pack is { IsSupported: true };
-        DownloadButton.IsVisible = !installed && _download is null;
+        DownloadButton.IsVisible = !installed && !downloading;
         DownloadButton.Content = $"Download the voices ({(pack?.DownloadBytes ?? 0) / 1_000_000} MB)";
         RemoveButton.IsVisible = installed;
-        CancelButton.IsVisible = DownloadProgress.IsVisible = _download is not null;
+        CancelButton.IsVisible = DownloadProgress.IsVisible = downloading;
+        DownloadProgress.Value = pack?.DownloadProgress ?? 0;
+        if (Choice.Engine == VoiceEngine.Phonon && pack?.DownloadError is { } error) ShowStatus($"The download failed: {error}");
 
         var voices = _voice.VoicesFor(Choice.Engine);
         _loading = true;
@@ -125,35 +129,37 @@ public partial class VoiceOptions : UserControl
         ShowEngine();
     }
 
-    private void OnDownload(object? sender, RoutedEventArgs e) => DownloadAsync().Forget("Voice: download");
-
-    // Closing the settings leaves it running: Save closes them too.
-    private async Task DownloadAsync()
+    private void OnDownload(object? sender, RoutedEventArgs e)
     {
-        if (_voice?.Phonon is not { } pack || _download is not null) return;
-        using var cancel = _download = new CancellationTokenSource();
         ShowStatus(null);
-        DownloadProgress.Value = 0;
-        ShowEngine();
-        try
-        {
-            var progress = new Progress<double>(done => DownloadProgress.Value = done);
-            await Task.Run(() => pack.InstallAsync(progress, cancel.Token));
-        }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
-        {
-            // The user's own Cancel.
-        }
-        catch (Exception ex)
-        {
-            Failures.Report("Voice: download", ex);
-            ShowStatus($"The download failed: {ex.Message}");
-        }
-        _download = null;
+        _voice?.Phonon?.StartDownload();
+    }
+
+    private void OnCancelDownload(object? sender, RoutedEventArgs e) => _voice?.Phonon?.CancelDownload();
+
+    // The download outlives this window, so its state is read from the pack, also by the next window.
+    /// <inheritdoc />
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (_voice?.Phonon is not { } pack) return;
+        pack.DownloadChanged += OnDownloadChanged;
         ShowEngine();
     }
 
-    private void OnCancelDownload(object? sender, RoutedEventArgs e) => _download?.Cancel();
+    /// <inheritdoc />
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromVisualTree(e);
+        if (_voice?.Phonon is { } pack) pack.DownloadChanged -= OnDownloadChanged;
+    }
+
+    private void OnDownloadChanged() => Dispatcher.UIThread.Post(() =>
+    {
+        if (_voice?.Phonon is not { } pack) return;
+        if (pack.IsDownloading && CancelButton.IsVisible) DownloadProgress.Value = pack.DownloadProgress; // only the bar moved
+        else ShowEngine();
+    });
 
     private void OnRemove(object? sender, RoutedEventArgs e)
     {

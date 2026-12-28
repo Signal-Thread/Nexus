@@ -29,14 +29,14 @@ public sealed class VoiceService
     private const int MaxRemembered = 32;
     private readonly ConcurrentDictionary<(VoiceEngine Engine, string? Voice, string Text), SpeechClip> _remembered = new();
 
-    private volatile Choice _choice = new(VoiceEngine.System, null, 100);
+    private volatile Choice _choice = new(VoiceEngine.System, null, null, 100);
     private Choice? _failedChoice; // only touched by the reader, with _failedAt
     private long _failedAt;
 
-    private sealed record Choice(VoiceEngine Engine, string? Voice, int Volume)
+    private sealed record Choice(VoiceEngine Engine, string? Voice, string? SystemVoice, int Volume)
     {
         public static Choice From(VoiceSettings settings)
-            => new(settings.Engine, settings.VoiceFor(settings.Engine), Math.Clamp(settings.Volume, 0, 100));
+            => new(settings.Engine, settings.VoiceFor(settings.Engine), settings.VoiceName, Math.Clamp(settings.Volume, 0, 100));
     }
 
     private readonly record struct Callout(string Text, long QueuedAt);
@@ -129,8 +129,7 @@ public sealed class VoiceService
                     _failedAt = _clock.GetTimestamp();
                 }
             }
-            // The chosen name belongs to the other engine, so the system speaks in its default voice.
-            SpeakWithSystem(callout.Text, choice.Engine == VoiceEngine.System ? choice.Voice : null, choice.Volume);
+            SpeakWithSystem(callout.Text, choice.SystemVoice, choice.Volume);
         }
     }
 

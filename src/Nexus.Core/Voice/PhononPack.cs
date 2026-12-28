@@ -32,6 +32,7 @@ public sealed class PhononPack
     private readonly PackFile? _runtime;
     private readonly IReadOnlyList<PackFile> _model;
     private readonly SemaphoreSlim _installing = new(1, 1);
+    private volatile CancellationTokenSource? _download;
 
     /// <summary>The pack in an app's data folder.</summary>
     public PhononPack(AppIdentity identity)
@@ -124,12 +125,100 @@ public sealed class PhononPack
             File.Delete(archive);
 
             DeleteFolder(_root);
-            Directory.Move(staging, _root);
+            await MoveAsync(staging, _root, ct).ConfigureAwait(false);
         }
         finally
         {
             TryDeleteFolder(staging);
             _installing.Release();
+        }
+    }
+
+    // A virus scanner can still hold one of the new files for a moment: don't throw 84 MB away over that.
+    private static async Task MoveAsync(string from, string to, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(from, to);
+                return;
+            }
+            catch (Exception ex) when (attempt < 10 && (ex is IOException or UnauthorizedAccessException))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>Raised, on any thread, when <see cref="IsDownloading"/>, <see cref="DownloadProgress"/> or <see cref="DownloadError"/> changes.</summary>
+    public event Action? DownloadChanged;
+
+    /// <summary>Whether a download started by <see cref="StartDownload"/> is running.</summary>
+    public bool IsDownloading => _download is not null;
+
+    /// <summary>How much of it is done, from 0 to 1.</summary>
+    public double DownloadProgress { get; private set; }
+
+    /// <summary>Why the last download failed, or null.</summary>
+    public string? DownloadError { get; private set; }
+
+    /// <summary>
+    /// Run <see cref="InstallAsync"/> in the background. The pack keeps its state, not the window that asked: the settings
+    /// can be closed and opened again while it runs. Does nothing while one is running.
+    /// </summary>
+    public void StartDownload()
+    {
+        var cancel = new CancellationTokenSource();
+        if (Interlocked.CompareExchange(ref _download, cancel, null) is not null)
+        {
+            cancel.Dispose();
+            return;
+        }
+        DownloadProgress = 0;
+        DownloadError = null;
+        DownloadChanged?.Invoke();
+        Task.Run(() => DownloadInBackgroundAsync(cancel)); // reports its own failures
+    }
+
+    /// <summary>Stop the running download, if any.</summary>
+    public void CancelDownload()
+    {
+        try { _download?.Cancel(); }
+        catch (ObjectDisposedException) { /* it finished just now */ }
+    }
+
+    private async Task DownloadInBackgroundAsync(CancellationTokenSource cancel)
+    {
+        try
+        {
+            await InstallAsync(new Reporter(this), cancel.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            // The user's own Cancel.
+        }
+        catch (Exception ex)
+        {
+            Failures.Report("Voice: download", ex);
+            DownloadError = ex.Message;
+        }
+        finally
+        {
+            _download = null;
+            cancel.Dispose();
+        }
+        DownloadChanged?.Invoke();
+    }
+
+    private sealed class Reporter(PhononPack pack) : IProgress<double>
+    {
+        public void Report(double value)
+        {
+            // Whole percents: the transfer reports hundreds of times.
+            if (value < 1 && value - pack.DownloadProgress < 0.01) return;
+            pack.DownloadProgress = value;
+            pack.DownloadChanged?.Invoke();
         }
     }
 
