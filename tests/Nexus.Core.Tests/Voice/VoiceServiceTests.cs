@@ -9,24 +9,24 @@ public class VoiceServiceTests
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
 
     private readonly FakeSystemVoice _system = new();
-    private readonly FakeEngine _edge = new();
+    private readonly FakeEngine _phonon = new();
     private readonly FakePlayer _player = new();
 
-    private VoiceService Service(VoiceEngine engine = VoiceEngine.Edge)
+    private VoiceService Service(VoiceEngine engine = VoiceEngine.Phonon)
     {
-        var service = new VoiceService(_system, new Dictionary<VoiceEngine, ISpeechEngine> { [VoiceEngine.Edge] = _edge }, _player, a => a());
-        service.Configure(new VoiceSettings { Engine = engine, VoiceName = "Zira", EdgeVoice = "Aria", Volume = 50 });
+        var service = new VoiceService(_system, new Dictionary<VoiceEngine, ISpeechEngine> { [VoiceEngine.Phonon] = _phonon }, _player, a => a());
+        service.Configure(new VoiceSettings { Engine = engine, VoiceName = "Zira", PhononVoice = "Easton", Volume = 50 });
         return service;
     }
 
     [Fact]
-    public void Nobody_sends_callouts_to_Microsoft_by_default()
+    public void The_system_voice_speaks_by_default()
     {
         Assert.Equal(VoiceEngine.System, new VoiceSettings().Engine);
         Service(new VoiceSettings().Engine).Speak("Fuel low");
 
         Assert.Equal(("Fuel low", "Zira", 50), Take(_system.Spoken));
-        Assert.Empty(_edge.Asked);
+        Assert.Empty(_phonon.Asked);
     }
 
     [Fact]
@@ -35,7 +35,7 @@ public class VoiceServiceTests
         Service().Speak("Fuel low");
 
         Assert.Equal([500], Take(_player.Played).Samples);
-        Assert.Equal(("Fuel low", "Aria"), Assert.Single(_edge.Asked));
+        Assert.Equal(("Fuel low", "Easton"), Assert.Single(_phonon.Asked));
         Assert.Empty(_system.Spoken);
     }
 
@@ -49,45 +49,45 @@ public class VoiceServiceTests
 
         Take(_player.Played);
         Take(_player.Played);
-        Assert.Single(_edge.Asked);
+        Assert.Single(_phonon.Asked);
     }
 
     [Fact]
     public void A_failed_engine_hands_the_callout_to_the_system_voice_and_rests()
     {
-        _edge.Failure = new HttpRequestException("down");
+        _phonon.Failure = new InvalidOperationException("down");
         var service = Service();
 
         service.Speak("Fuel low");
         service.Speak("Shields down");
 
-        // In the system's default voice: "Aria" is not one of its names.
+        // In the system's default voice: "Easton" is not one of its names.
         Assert.Equal(("Fuel low", null, 50), Take(_system.Spoken));
         Assert.Equal(("Shields down", null, 50), Take(_system.Spoken));
-        Assert.Single(_edge.Asked);
+        Assert.Single(_phonon.Asked);
     }
 
     [Fact]
     public void Without_a_system_voice_the_engine_is_tried_every_time()
     {
         _system.IsAvailable = false;
-        _edge.Failure = new HttpRequestException("down");
+        _phonon.Failure = new InvalidOperationException("down");
         var service = Service();
 
         service.Speak("one");
         service.Speak("two");
 
-        Assert.True(SpinWait.SpinUntil(() => _edge.Asked.Count == 2, Patience));
+        Assert.True(SpinWait.SpinUntil(() => _phonon.Asked.Count == 2, Patience));
         Assert.Empty(_system.Spoken);
     }
 
     [Fact]
     public async Task A_test_reports_the_failure_instead_of_falling_back()
     {
-        _edge.Failure = new HttpRequestException("down");
+        _phonon.Failure = new InvalidOperationException("down");
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => Service(VoiceEngine.System).TestAsync("hello",
-            new VoiceSettings { Engine = VoiceEngine.Edge }, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Service(VoiceEngine.System).TestAsync("hello",
+            new VoiceSettings { Engine = VoiceEngine.Phonon }, TestContext.Current.CancellationToken));
 
         Assert.Empty(_system.Spoken);
     }
@@ -124,7 +124,7 @@ public class VoiceServiceTests
         public ConcurrentQueue<(string Text, string? Voice)> Asked { get; } = [];
         public Exception? Failure { get; set; }
         public bool IsReady => true;
-        public IReadOnlyList<string> Voices => ["Aria"];
+        public IReadOnlyList<string> Voices => ["Easton"];
 
         public Task<SpeechClip> SynthesizeAsync(string text, string? voice, CancellationToken ct)
         {

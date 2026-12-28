@@ -12,8 +12,7 @@ public sealed class VoiceSettings
     public bool Enabled { get; set; }
 
     /// <summary>
-    /// What speaks. The operating system's voices unless the user picks another: choosing <see cref="VoiceEngine.Edge"/>
-    /// is the consent to send the callouts' text to Microsoft, so nothing else may set it.
+    /// What speaks. The operating system's voices unless the user picks another.
     /// </summary>
     public VoiceEngine Engine { get; set; }
 
@@ -23,14 +22,10 @@ public sealed class VoiceSettings
     /// <summary>Chosen Phonon voice, or null for the default.</summary>
     public string? PhononVoice { get; set; }
 
-    /// <summary>Chosen Microsoft Edge voice, or null for the default.</summary>
-    public string? EdgeVoice { get; set; }
-
     /// <summary>The voice chosen for <paramref name="engine"/>, or null for its default.</summary>
     public string? VoiceFor(VoiceEngine engine) => engine switch
     {
         VoiceEngine.Phonon => PhononVoice,
-        VoiceEngine.Edge => EdgeVoice,
         _ => VoiceName,
     };
 
@@ -40,7 +35,6 @@ public sealed class VoiceSettings
         switch (engine)
         {
             case VoiceEngine.Phonon: PhononVoice = name; break;
-            case VoiceEngine.Edge: EdgeVoice = name; break;
             default: VoiceName = name; break;
         }
     }
@@ -52,7 +46,6 @@ public sealed class VoiceSettings
         Engine = other.Engine;
         VoiceName = other.VoiceName;
         PhononVoice = other.PhononVoice;
-        EdgeVoice = other.EdgeVoice;
         Volume = Math.Clamp(other.Volume, 0, 100);
     }
 

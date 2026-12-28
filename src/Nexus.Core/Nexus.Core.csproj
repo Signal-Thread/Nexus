@@ -16,8 +16,6 @@
     <!-- Cross-platform audio playback backend for the radio player (RadioPlayerService). -->
     <PackageReference Include="LibVLCSharp" Version="3.10.2" />
     <PackageReference Include="DiscordRichPresence" Version="1.6.1.70" />
-    <!-- Decodes the MP3 that the Microsoft Edge voices arrive as (EdgeSpeechEngine). Managed, no native library. -->
-    <PackageReference Include="NLayer" Version="3.1.1" />
   </ItemGroup>
 
   <ItemGroup>

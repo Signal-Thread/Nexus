@@ -8,7 +8,4 @@ public enum VoiceEngine
 
     /// <summary>Gradium's Phonon model, run on this PC from files downloaded once (<see cref="PhononPack"/>).</summary>
     Phonon = 1,
-
-    /// <summary>Microsoft Edge's online read-aloud voices. Every callout's text is sent to Microsoft.</summary>
-    Edge = 2,
 }

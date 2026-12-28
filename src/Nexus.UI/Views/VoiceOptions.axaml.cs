@@ -17,7 +17,6 @@ public partial class VoiceOptions : UserControl
 
     private VoiceService? _voice;
     private string _sample = "";
-    private string _spokenText = "";
     private bool _loading;
     private CancellationTokenSource? _download;
 
@@ -37,14 +36,12 @@ public partial class VoiceOptions : UserControl
     /// <param name="voice">The app's voice.</param>
     /// <param name="saved">What is saved.</param>
     /// <param name="sample">What "Test voice" says.</param>
-    /// <param name="spokenText">What the callouts can contain, to complete "Microsoft gets the text of every callout, ...".</param>
-    public void Load(VoiceService voice, VoiceSettings saved, string sample, string spokenText)
+    public void Load(VoiceService voice, VoiceSettings saved, string sample)
     {
         ArgumentNullException.ThrowIfNull(voice);
         ArgumentNullException.ThrowIfNull(saved);
         _voice = voice;
         _sample = sample;
-        _spokenText = spokenText;
         Choice.CopyVoiceFrom(saved);
 
         _loading = true;
@@ -52,7 +49,6 @@ public partial class VoiceOptions : UserControl
             {
                 new EngineItem(VoiceEngine.System, OperatingSystem.IsWindows() ? "Windows voices" : "None on this system"),
                 new EngineItem(VoiceEngine.Phonon, "Phonon (offline, runs on this PC)"),
-                new EngineItem(VoiceEngine.Edge, "Edge TTS (online, from Microsoft)"),
             }
             .Where(e => e.Engine is VoiceEngine.System || e.Engine == saved.Engine || voice.IsSupported(e.Engine))
             .ToArray();
@@ -81,9 +77,6 @@ public partial class VoiceOptions : UserControl
             VoiceEngine.Phonon when pack is { IsSupported: false } => "Phonon does not run on this PC: it needs a processor with AVX2.",
             VoiceEngine.Phonon => "Natural English voices from Gradium that run on this PC. Nothing you hear is sent anywhere. "
                 + "They need one download from GitHub and Hugging Face. " + FallbackNote("until then"),
-            VoiceEngine.Edge => "Natural voices from Microsoft Edge's Read Aloud. They need the internet: "
-                + $"Microsoft gets the text of every callout, {_spokenText}, and your IP address. "
-                + "Microsoft doesn't publish this service for other apps, so it can stop working at any time. " + FallbackNote("when it does"),
             _ when _voice.IsSupported(VoiceEngine.System) => "The voices installed in Windows. They work offline.",
             _ => "There is no built-in voice on this system. Pick another engine to hear callouts.",
         };

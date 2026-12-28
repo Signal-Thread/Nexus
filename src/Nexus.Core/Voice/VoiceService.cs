@@ -6,8 +6,8 @@ using Nexus.Core.Telemetry;
 namespace Nexus.Core.Voice;
 
 /// <summary>
-/// Speaks callouts with the engine the user chose. When Phonon or Edge fails, the callout is spoken by the operating
-/// system's voice instead (where there is one), so a missing file or a dead connection never swallows a warning.
+/// Speaks callouts with the engine the user chose. When Phonon fails, the callout is spoken by the operating
+/// system's voice instead (where there is one), so a missing file or a crash never swallows a warning.
 /// </summary>
 public sealed class VoiceService
 {
@@ -25,7 +25,7 @@ public sealed class VoiceService
     private readonly Channel<Callout> _queue = Channel.CreateBounded<Callout>(
         new BoundedChannelOptions(MaxWaiting) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
 
-    // Alerts repeat ("Shields down"), so the last few are kept: they then play at once, and Edge isn't asked again.
+    // Alerts repeat ("Shields down"), so the last few are kept: they then play at once.
     private const int MaxRemembered = 32;
     private readonly ConcurrentDictionary<(VoiceEngine Engine, string? Voice, string Text), SpeechClip> _remembered = new();
 
@@ -110,7 +110,7 @@ public sealed class VoiceService
             if (_clock.GetElapsedTime(callout.QueuedAt) > Stale) continue; // old news by now
             var choice = _choice;
 
-            // Don't make every callout wait for a service that was down a moment ago.
+            // Don't make every callout wait for an engine that failed a moment ago.
             var down = _system.IsAvailable && choice == _failedChoice && _clock.GetElapsedTime(_failedAt) < RetryAfter;
             if (!down && choice.Engine != VoiceEngine.System)
             {
