@@ -1,0 +1,247 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Nexus.Core.Secrets;
+using Nexus.Core.Telemetry;
+
+namespace Nexus.Core.Settings;
+
+/// <summary>One secret an older version kept in the settings file, for <see cref="SettingsFileStore{TSettings}.MigrateSecrets"/>.</summary>
+/// <typeparam name="TSettings">The app's settings document.</typeparam>
+/// <param name="Name">Its name in the <see cref="ISecretStore"/>.</param>
+/// <param name="JsonPath">Where it is in the file, property names joined by dots: <c>Uex.AppToken</c>.</param>
+/// <param name="Get">Reads the old plaintext property.</param>
+/// <param name="Clear">Empties that property.</param>
+public sealed record LegacySecret<TSettings>(string Name, string JsonPath, Func<TSettings, string?> Get, Action<TSettings> Clear);
+
+/// <summary>What became of the old plaintext secrets.</summary>
+/// <param name="Pending">
+/// The secrets still in the settings file, by name, and why: the store could not take them (keep using the settings
+/// property only for authoritative primary settings), or, with <see cref="SecretOutcome.Ok"/>, it did but the settings
+/// file could not be saved (read them from the store). Backup values in <see cref="SecretMigrationResult.RecoveryRequired"/>
+/// must not be used; they require an explicit decision after reloading. The next start tries again.
+/// </param>
+/// <param name="StaleCopies">Whether old copies beside the settings file still hold them.</param>
+public sealed record SecretMigrationResult(IReadOnlyDictionary<string, SecretOutcome> Pending, StaleCopyCleanup StaleCopies)
+{
+    /// <summary>Ambiguous legacy credentials from a backup, cleared in memory but preserved on disk until recovery is resolved.</summary>
+    public IReadOnlyCollection<string> RecoveryRequired { get; init; } = [];
+
+    /// <summary>No plaintext secret is known to be left in the app's files.</summary>
+    public bool IsComplete => RecoveryRequired.Count == 0 && Pending.Count == 0 && StaleCopies == StaleCopyCleanup.Clean;
+}
+
+/// <summary>How to handle a backup credential when the protected store confirms it is absent.</summary>
+public enum BackupSecretRecovery
+{
+    /// <summary>Default: leave the backup intact and ask the user to decide. Never use its credential automatically.</summary>
+    RequireDecision,
+    /// <summary>After explicit user authorization, migrate the old backup credential when no protected value exists.</summary>
+    RestoreWhenAbsent,
+    /// <summary>After explicit user authorization, discard the old backup credential when no protected value exists.</summary>
+    DiscardWhenAbsent,
+}
+
+/// <summary>How <see cref="SettingsFileStore.ScrubStaleCopies"/> ended.</summary>
+public enum StaleCopyCleanup
+{
+    /// <summary>No copy is known to hold a secret any more.</summary>
+    Clean,
+
+    /// <summary>Nothing was touched: the settings file still holds a secret, or could not be read to check.</summary>
+    NotMigrated,
+
+    /// <summary>A copy could not be read, rewritten or deleted, so it may still hold one. Already reported.</summary>
+    Incomplete,
+}
+
+public abstract partial class SettingsFileStore
+{
+    private const string ScrubArea = "Settings: remove secrets from old copies";
+
+    /// <summary>
+    /// Removes secrets from the copies kept beside the settings file, once the settings file itself no longer holds
+    /// them. Safe on every start: it changes only copies that may hold one. Never throws.
+    /// </summary>
+    /// <param name="secretPaths">Where the secrets were, property names joined by dots: <c>Uex.AppToken</c>.</param>
+    /// <remarks>
+    /// <para><b>.bak</b> is what the next start falls back on, so it is replaced by a copy of the current settings rather
+    /// than deleted.</para>
+    /// <para><b>.corrupt-*</b> cannot be parsed, so a secret cannot be cut out of it with certainty. One in which a
+    /// secret's property name appears with anything but an empty value is deleted, and what else could have been
+    /// recovered from it goes too. One that never mentions them is kept; if the damage hit the name itself, a value
+    /// could remain there.</para>
+    /// <para><b>.tmp</b> and <b>.migrating</b> are only there after a crash, and are deleted.</para>
+    /// <para>Copies the app did not make (backup software, a synced folder, the free space of the disk) are out of
+    /// reach. A user who worries about those has to replace the key where it was issued.</para>
+    /// </remarks>
+    public StaleCopyCleanup ScrubStaleCopies(IReadOnlyCollection<string> secretPaths)
+    {
+        ArgumentNullException.ThrowIfNull(secretPaths);
+        lock (_writeGate)
+        {
+            if (_primaryUnreadable || _backupRecoveryPending) return StaleCopyCleanup.NotMigrated;
+            byte[] current;
+            try
+            {
+                if (!File.Exists(_path)) return StaleCopyCleanup.NotMigrated;
+                current = File.ReadAllBytes(_path);
+                if (HoldsSecret(current, secretPaths) != false) return StaleCopyCleanup.NotMigrated;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Failures.Report(ScrubArea, ex);
+                return StaleCopyCleanup.NotMigrated;
+            }
+
+            var clean = Scrub(() =>
+            {
+                if (File.Exists(BackupPath) && HoldsSecret(File.ReadAllBytes(BackupPath), secretPaths) != false)
+                    PrivateFile.Replace(BackupPath, stream => stream.Write(current));
+            });
+            foreach (var leftover in new[] { _path + PrivateFile.TempSuffix, BackupPath + PrivateFile.TempSuffix, _path + ".migrating" })
+                clean &= Scrub(() => File.Delete(leftover));
+            clean &= Scrub(() =>
+            {
+                var full = System.IO.Path.GetFullPath(_path);
+                var pattern = System.IO.Path.GetFileName(full) + ".corrupt-*";
+                foreach (var damaged in Directory.GetFiles(System.IO.Path.GetDirectoryName(full)!, pattern))
+                    clean &= Scrub(() => { if (MayMentionSecret(File.ReadAllText(damaged), secretPaths)) File.Delete(damaged); });
+            });
+            return clean ? StaleCopyCleanup.Clean : StaleCopyCleanup.Incomplete;
+        }
+    }
+
+    /// <summary>One step of the clean-up, so that a file in use does not keep the others from being cleaned.</summary>
+    private static bool Scrub(Action step)
+    {
+        try { step(); return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Failures.Report(ScrubArea, ex);
+            return false;
+        }
+    }
+
+    /// <summary>Whether the document has a value at any of the paths; null when it is not a settings document at all.</summary>
+    private static bool? HoldsSecret(byte[] json, IEnumerable<string> paths)
+    {
+        try
+        {
+            var utf8 = json.AsMemory();
+            if (utf8.Span.StartsWith("\uFEFF"u8)) utf8 = utf8[3..];
+            using var document = JsonDocument.Parse(utf8);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
+            return paths.Any(path => HasValue(document.RootElement, path.Split('.')));
+        }
+        catch (JsonException) { return null; }   // not reported: the caller treats it as "may hold one", and loading reports damage
+    }
+
+    /// <summary>Follows every property that matches, whatever its case: a repeated one would hide a value otherwise.</summary>
+    private static bool HasValue(JsonElement element, ReadOnlySpan<string> path)
+    {
+        if (path.IsEmpty)
+            return element.ValueKind != JsonValueKind.Null && !(element.ValueKind == JsonValueKind.String && element.GetString() is "");
+        if (element.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in element.EnumerateObject())
+            if (property.Name.Equals(path[0], StringComparison.OrdinalIgnoreCase) && HasValue(property.Value, path[1..])) return true;
+        return false;
+    }
+
+    /// <summary>Whether damaged text names one of the secrets with anything but <c>null</c> or <c>""</c> after it.</summary>
+    private static bool MayMentionSecret(string text, IEnumerable<string> paths)
+        => paths.Select(path => path[(path.LastIndexOf('.') + 1)..]).Any(property =>
+            Regex.IsMatch(text, $"{Regex.Escape(property)}(?!\"\\s*:\\s*(null|\"\")\\s*[,}}])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+
+    /// <summary>
+    /// Moves plaintext secrets into <paramref name="secrets"/>, in an order a crash cannot hurt: each is written to the
+    /// store and read back; only then are they emptied in the settings and those saved; only then are the old copies
+    /// cleaned.
+    /// </summary>
+    private protected SecretMigrationResult MigrateSecretsCore<TSettings>(TSettings settings, ISecretStore secrets,
+        IReadOnlyCollection<LegacySecret<TSettings>> legacy, bool mayPrompt, BackupSecretRecovery backupRecovery) where TSettings : NexusSettings
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(secrets);
+        ArgumentNullException.ThrowIfNull(legacy);
+
+        // Serialise migration with other settings writes and stale-copy cleanup. In particular, a failed
+        // recovery must set its save guard before any other writer can publish the recovered settings.
+        lock (_writeGate)
+        {
+            var pending = new Dictionary<string, SecretOutcome>();
+            var moved = new List<LegacySecret<TSettings>>();
+            var recovery = new List<string>();
+
+            if (_backupRecoveryPending)
+            {
+                // The previous call cleared untrusted values from this object. Reload from disk before
+                // trying again; an empty in-memory field is not proof that the backup was resolved.
+                return new(new Dictionary<string, SecretOutcome>(), StaleCopyCleanup.NotMigrated)
+                { RecoveryRequired = _backupRecoveryNames };
+            }
+
+            foreach (var secret in legacy)
+            {
+                if (secret.Get(settings) is not { Length: > 0 } value) continue;
+                var outcome = SecretOutcome.Failed;
+                if (_primaryUnreadable || _loadedFromBackup)
+                {
+                    // A backup might contain a revoked or superseded credential. An existing protected
+                    // value always wins, and absence alone does not authorize restoring the old one.
+                    if (!_primaryUnreadable)
+                    {
+                        var read = secrets.Read(secret.Name, mayPrompt);
+                        outcome = read.Status switch
+                        {
+                            SecretReadStatus.Found => SecretOutcome.Ok,
+                            SecretReadStatus.Absent when backupRecovery == BackupSecretRecovery.RestoreWhenAbsent
+                                => WriteAndVerify(secrets, secret.Name, value, mayPrompt),
+                            SecretReadStatus.Absent when backupRecovery == BackupSecretRecovery.DiscardWhenAbsent
+                                => SecretOutcome.Ok,
+                            SecretReadStatus.Unavailable => read.Outcome,
+                            _ => SecretOutcome.Failed,
+                        };
+                    }
+                    if (outcome != SecretOutcome.Ok)
+                    {
+                        recovery.Add(secret.Name);
+                        // Never let a consumer use a stale credential while recovery is unresolved.
+                        // Keep the on-disk backup untouched until the user chooses how to proceed.
+                        secret.Clear(settings);
+                    }
+                }
+                else outcome = WriteAndVerify(secrets, secret.Name, value, mayPrompt);
+
+                if (outcome == SecretOutcome.Ok) moved.Add(secret);
+                else pending[secret.Name] = outcome;
+            }
+
+            foreach (var secret in moved) secret.Clear(settings);
+            if (recovery.Count > 0)
+            {
+                _backupRecoveryNames = [.. recovery];
+                _backupRecoveryPending = true;
+                return new(pending, StaleCopyCleanup.NotMigrated) { RecoveryRequired = _backupRecoveryNames };
+            }
+
+            if (moved.Count > 0 && !TrySave(settings))
+                foreach (var secret in moved) pending[secret.Name] = SecretOutcome.Ok;
+
+            return new(pending, ScrubStaleCopies([.. legacy.Select(secret => secret.JsonPath)]));
+        }
+    }
+
+    /// <summary>
+    /// A value still in the settings wins over one in the store: an older version of the app, run after a move, is what
+    /// put it there.
+    /// </summary>
+    private static SecretOutcome WriteAndVerify(ISecretStore secrets, string name, string value, bool mayPrompt)
+    {
+        if (secrets.Read(name, mayPrompt).Value == value) return SecretOutcome.Ok;
+        var written = secrets.TryWrite(name, value, mayPrompt);
+        if (written != SecretOutcome.Ok) return written;
+        var read = secrets.Read(name, mayPrompt);
+        if (read.Status == SecretReadStatus.Unavailable) return read.Outcome;
+        return read.Value == value ? SecretOutcome.Ok : SecretOutcome.Failed;
+    }
+}
