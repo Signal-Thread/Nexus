@@ -5,7 +5,7 @@ Dangerous) and [OrbitOS](https://github.com/Signal-Thread/OrbitOS) (Star Citizen
 
 | Path | What it is |
 |---|---|
-| `src/Nexus.Core` | No UI: settings and secret storage, updates, failure reporting and scrubbing, Discord client, voice, keybind backup, radio, the dashboard layout model |
+| `src/Nexus.Core` | No UI: settings storage, updates, failure reporting and scrubbing, Discord client, voice, keybind backup, radio, the dashboard layout model |
 | `src/Nexus.UI` | Avalonia: palettes, the card system and workspace tabs, dialogs and consent windows, crash reporting and usage statistics, shell services |
 | `src/Shared/LibraryFaults.cs` | Compiled into the apps' game libraries, which can't reference `Nexus.Core`, so they can report failures |
 | `src/CrashReporting.targets` | Sentry build settings, imported by each app's project |

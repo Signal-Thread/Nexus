@@ -9,7 +9,7 @@ namespace Nexus.Core.Settings;
 /// <see cref="SettingsFileStore{TSettings}"/>; this non-generic half lets shared services (the radio
 /// player's delayed save) persist the settings without knowing the app's settings type.
 /// </summary>
-public abstract partial class SettingsFileStore
+public abstract class SettingsFileStore
 {
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
@@ -183,7 +183,7 @@ public abstract partial class SettingsFileStore
             if (File.Exists(path) || !File.Exists(legacyPath)) return;
 
             var dir = System.IO.Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) PrivateFile.CreateDirectory(dir);
+            if (!string.IsNullOrEmpty(dir)) CreatePrivateDirectory(dir);
 
             // Copy via a temp name + rename so a crash mid-copy can't leave a truncated
             // settings.json that would shadow the still-intact legacy file on the next run.
@@ -238,13 +238,14 @@ public abstract partial class SettingsFileStore
             try
             {
                 var dir = System.IO.Path.GetDirectoryName(_path);
-                if (!string.IsNullOrEmpty(dir)) PrivateFile.CreateDirectory(dir);
+                if (!string.IsNullOrEmpty(dir)) CreatePrivateDirectory(dir);
 
                 // Write the whole document to a sibling temp file, then swap it in, so a crash or power
                 // loss mid-write leaves the previous settings intact instead of a truncated file (which
                 // would lose everything the app keeps there, keys and tokens included).
-                tmp = _path + PrivateFile.TempSuffix;
-                using (var fs = PrivateFile.CreateNew(tmp))
+                tmp = _path + ".tmp";
+                File.Delete(tmp);
+                using (var fs = new FileStream(tmp, PrivateWriteOptions()))
                 {
                     // The runtime type, so the app's own sections are written alongside the shared ones.
                     JsonSerializer.Serialize(fs, settings, settings.GetType(), Options);
@@ -296,10 +297,27 @@ public abstract partial class SettingsFileStore
     // Unix it must not be readable by other accounts, which the default umask would otherwise allow.
     // A no-op on Windows, where the per-user LocalAppData ACL already scopes the folder.
 
+    private const UnixFileMode OwnerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    private const UnixFileMode OwnerDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+    private static void CreatePrivateDirectory(string dir)
+    {
+        if (Directory.Exists(dir)) return; // never re-chmod a folder we didn't create (it may be shared)
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
+        else Directory.CreateDirectory(dir, OwnerDirectory);
+    }
+
+    private static FileStreamOptions PrivateWriteOptions()
+    {
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = OwnerFile;
+        return options;
+    }
+
     private static void RestrictToOwner(string file)
     {
         if (OperatingSystem.IsWindows()) return;
-        try { if (File.Exists(file)) File.SetUnixFileMode(file, PrivateFile.OwnerFile); }
+        try { if (File.Exists(file)) File.SetUnixFileMode(file, OwnerFile); }
         catch (Exception ex) { Failures.Report("Settings: restrict access", ex); }
     }
 }
@@ -330,18 +348,4 @@ public class SettingsFileStore<TSettings> : SettingsFileStore where TSettings : 
 
     /// <summary>Reads the settings without side effects (see <see cref="SettingsFileStore.PeekCore{TSettings}"/>). Never throws.</summary>
     public TSettings Peek() => PeekCore<TSettings>();
-
-    /// <summary>
-    /// Moves secrets an older version kept in the settings file into <paramref name="secrets"/>, and cleans the old copies
-    /// beside the file (see <see cref="SettingsFileStore.ScrubStaleCopies"/>). Call it on every start after
-    /// <see cref="Load"/>, off the UI thread: with nothing to move it only finishes a clean-up that was interrupted. A
-    /// secret the store does not take stays in <paramref name="settings"/> and in the file, so nothing is lost. Never throws.
-    /// </summary>
-    /// <param name="settings">The loaded settings; the moved secrets are emptied in it.</param>
-    /// <param name="secrets">Where they go.</param>
-    /// <param name="legacy">Every secret the settings file ever held.</param>
-    /// <param name="mayPrompt">See the remarks on <see cref="Secrets.ISecretStore"/>.</param>
-    public SecretMigrationResult MigrateSecrets(TSettings settings, Secrets.ISecretStore secrets,
-        IReadOnlyCollection<LegacySecret<TSettings>> legacy, bool mayPrompt = false)
-        => MigrateSecretsCore(settings, secrets, legacy, mayPrompt);
 }
