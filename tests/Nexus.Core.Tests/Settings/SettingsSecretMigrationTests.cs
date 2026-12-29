@@ -452,8 +452,119 @@ public sealed class SettingsSecretMigrationTests : IDisposable
         settings.Online.Token = Token;
         Assert.True(store.TrySave(settings));
 
+        // From a backup the stored value would win without a question.
+        Assert.Equal(["token"], Start().Result.Conflicts);
+    }
+
+    [Theory]
+    [InlineData(SecretConflictChoice.UseFile, Token)]
+    [InlineData(SecretConflictChoice.KeepStored, "stored-token")]
+    public void A_file_and_a_store_that_differ_need_a_decision(SecretConflictChoice choice, string kept)
+    {
+        _secrets.Values["token"] = "stored-token";
+        var before = File.ReadAllBytes(SettingsPath);
+        var store = new SettingsFileStore<AppSettings>(SettingsPath);
+        var settings = store.Load();
+
+        var result = store.MigrateSecrets(settings, _secrets, Legacy);
+
+        Assert.Equal(["token"], result.Conflicts);
+        Assert.Equal(["token"], result.RecoveryRequired);
+        Assert.Equal("stored-token", _secrets.Values["token"]);
+        Assert.Null(settings.Online.Token);
+        Assert.False(store.TrySave(settings));
+        Assert.Equal(before, File.ReadAllBytes(SettingsPath));
+
+        Assert.True(store.MigrateSecrets(store.Load(), _secrets, Legacy, conflicts: choice).IsComplete);
+        Assert.Equal(kept, _secrets.Values["token"]);
+        Assert.Empty(FilesWithSecrets);
+        Assert.True(store.TrySave(settings));
+    }
+
+    [Fact]
+    public void Reading_the_file_again_does_not_let_a_save_destroy_the_backup_before_the_decision_is_carried_out()
+    {
+        WriteOld(BackupPath, "older");
+        File.Delete(SettingsPath);
+        var store = new SettingsFileStore<AppSettings>(SettingsPath);
+        var live = store.Load();
+        Assert.NotEmpty(store.MigrateSecrets(live, _secrets, Legacy).RecoveryRequired);
+
+        var again = store.Load();
+        Assert.False(store.TrySave(live));
+        _secrets.OnWrite = _ =>
+        {
+            Assert.False(SaveElsewhere(store, live));
+            return SecretOutcome.Ok;
+        };
+
+        Assert.True(store.MigrateSecrets(again, _secrets, Legacy, backupRecovery: BackupSecretRecovery.RestoreWhenAbsent).IsComplete);
+        Assert.Equal((Token, Phrase), (_secrets.Values["token"], _secrets.Values["passphrase"]));
+        Assert.True(store.TrySave(live));
+    }
+
+    [Fact]
+    public void Settings_saved_while_the_store_is_busy_are_neither_held_up_nor_overwritten()
+    {
+        var store = new SettingsFileStore<AppSettings>(SettingsPath);
+        var (live, copy) = (store.Load(), store.Load());
+        live.Theme = "changed meanwhile";
+        _secrets.OnWrite = _ =>
+        {
+            Assert.True(SaveElsewhere(store, live));
+            return SecretOutcome.Ok;
+        };
+
+        var result = store.MigrateSecrets(copy, _secrets, Legacy);
+
+        Assert.Equal(SecretOutcome.Ok, result.Pending["token"]);
+        Assert.False(result.IsComplete);
+        Assert.Equal("changed meanwhile", store.Peek().Theme);
+        _secrets.OnWrite = null;
         Assert.True(Start().Result.IsComplete);
-        Assert.Equal(Token, _secrets.Values["token"]);
+        Assert.Equal("changed meanwhile", store.Peek().Theme);
+        Assert.Empty(FilesWithSecrets);
+    }
+
+    /// <summary>Saves as another thread would, which must not have to wait for the store.</summary>
+    private static bool SaveElsewhere(SettingsFileStore store, NexusSettings settings)
+    {
+        var save = Task.Run(() => store.TrySave(settings));
+        Assert.True(save.Wait(TimeSpan.FromSeconds(10)), "The save waited for the credential store.");
+        return save.Result;
+    }
+
+    [Fact]
+    public void Discarding_the_old_credentials_discards_the_damaged_copy_too()
+    {
+        WriteOld(BackupPath, "older");
+        File.WriteAllText(SettingsPath, $$"""{"Online":{"Token":"{{Token}}"},"Passphrase":"{{Phrase}}",""");
+        var store = new SettingsFileStore<AppSettings>(SettingsPath);
+        store.MigrateSecrets(store.Load(), _secrets, Legacy);
+        Assert.Contains(FilesWithSecrets, f => f.Contains(".corrupt-"));
+
+        Assert.True(store.MigrateSecrets(store.Load(), _secrets, Legacy, backupRecovery: BackupSecretRecovery.DiscardWhenAbsent).IsComplete);
+
+        Assert.Empty(FilesWithSecrets);
+        Assert.Empty(_secrets.Values);
+    }
+
+    [Fact]
+    public void A_damaged_copy_goes_once_every_credential_it_names_is_settled()
+    {
+        File.WriteAllText(SettingsPath, """{"InstallId":"abc"}""");
+        var damaged = SettingsPath + ".corrupt-1";
+        File.WriteAllText(damaged, $$"""{"Online":{"Token":"{{Token}}"},"Passphrase":"{{Phrase}}",""");
+        var store = new SettingsFileStore<AppSettings>(SettingsPath);
+        store.Load();
+        string[] paths = ["Online.Token", "Passphrase"];
+
+        Assert.Equal(StaleCopyCleanup.Incomplete, store.ScrubStaleCopies(paths));
+        Assert.Equal(StaleCopyCleanup.Incomplete, store.ScrubStaleCopies(paths, ["Online.Token"]));
+        Assert.True(File.Exists(damaged));
+
+        Assert.Equal(StaleCopyCleanup.Clean, store.ScrubStaleCopies(paths, paths));
+        Assert.False(File.Exists(damaged));
     }
 
     [Fact]
