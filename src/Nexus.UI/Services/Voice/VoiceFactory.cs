@@ -8,8 +8,8 @@ namespace Nexus.UI.Services.Voice;
 public static class VoiceFactory
 {
     /// <summary>
-    /// Windows gets its own voices (SAPI) and Phonon; Linux only Phonon. Nothing is downloaded until the user asks
-    /// for it in the settings. Call it on the UI thread.
+    /// Windows gets its own voices (SAPI), Phonon and Azure Speech; Linux only the last two. Nothing is downloaded or sent
+    /// until the user asks for it in the settings. Call it on the UI thread.
     /// </summary>
     public static VoiceService Create(AppIdentity identity)
     {
@@ -21,6 +21,6 @@ public static class VoiceFactory
         };
         // SAPI is a COM object of the thread that made it. Dispatcher.UIThread is looked up only when something is said:
         // touching it earlier would set the dispatcher up before the app has.
-        return new VoiceService(system, engines, player, action => Dispatcher.UIThread.Post(action));
+        return new VoiceService(system, engines, player, action => Dispatcher.UIThread.Post(action), new AzureSpeech(identity));
     }
 }

@@ -8,4 +8,7 @@ public enum VoiceEngine
 
     /// <summary>Gradium's Phonon model, run on this PC from files downloaded once (<see cref="PhononPack"/>).</summary>
     Phonon = 1,
+
+    /// <summary>Microsoft's Azure Speech, online, with the user's own key (<see cref="AzureSpeech"/>).</summary>
+    Azure = 2,
 }

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Nexus.Core.Settings;
+using Nexus.Core.Telemetry;
 using Nexus.Core.Voice;
 
 namespace Nexus.Core.Tests.Voice;
@@ -11,11 +12,17 @@ public class VoiceServiceTests
     private readonly FakeSystemVoice _system = new();
     private readonly FakeEngine _phonon = new();
     private readonly FakePlayer _player = new();
+    private readonly FakeAzure _azure = new() { Body = [0, 64] };
+    private string? _azureKey = "0123456789abcdef";
 
     private VoiceService Service(VoiceEngine engine = VoiceEngine.Phonon)
     {
-        var service = new VoiceService(_system, new Dictionary<VoiceEngine, ISpeechEngine> { [VoiceEngine.Phonon] = _phonon }, _player, a => a());
-        service.Configure(new VoiceSettings { Engine = engine, VoiceName = "Zira", PhononVoice = "Easton", Volume = 50 });
+        var service = new VoiceService(_system, new Dictionary<VoiceEngine, ISpeechEngine> { [VoiceEngine.Phonon] = _phonon }, _player, a => a(), _azure.Speech);
+        service.Configure(new VoiceSettings
+        {
+            Engine = engine, VoiceName = "Zira", PhononVoice = "Easton", Volume = 50,
+            AzureKey = _azureKey, AzureRegion = "eastus", AzureVoice = "en-GB-RyanNeural",
+        });
         return service;
     }
 
@@ -109,6 +116,57 @@ public class VoiceServiceTests
         Service((VoiceEngine)99).Speak("Fuel low");
 
         Assert.Equal("Fuel low", Take(_system.Spoken).Text);
+    }
+
+    [Fact]
+    public void Azure_speaks_a_callout_once_and_then_from_memory()
+    {
+        var service = Service(VoiceEngine.Azure);
+
+        service.Speak("Fuel low");
+        service.Speak("Fuel low");
+
+        Take(_player.Played);
+        Take(_player.Played);
+        Assert.Equal(1, _azure.Requests);
+        Assert.Contains("en-GB-RyanNeural", _azure.Sent);
+        Assert.Empty(_system.Spoken);
+    }
+
+    [Fact]
+    public void Without_a_key_nothing_is_sent_and_the_system_voice_speaks()
+    {
+        _azureKey = null;
+
+        Service(VoiceEngine.Azure).Speak("Fuel low");
+
+        Assert.Equal(("Fuel low", "Zira", 50), Take(_system.Spoken));
+        Assert.Equal(0, _azure.Requests);
+    }
+
+    [Fact]
+    public void A_refused_key_is_shown_to_the_user_and_the_system_voice_speaks()
+    {
+        _azure.Status = System.Net.HttpStatusCode.Unauthorized;
+        try
+        {
+            Service(VoiceEngine.Azure).Speak("Fuel low");
+
+            Assert.Equal("Fuel low", Take(_system.Spoken).Text);
+            Assert.Contains(UserPrompts.Current, p => p.Message.Contains("Azure refused the key"));
+        }
+        finally { UserPrompts.Clear("Voice: Azure key"); }
+    }
+
+    [Fact]
+    public async Task Testing_Azure_without_a_key_says_what_is_missing()
+    {
+        _azureKey = null;
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Service().TestAsync("hello",
+            new VoiceSettings { Engine = VoiceEngine.Azure }, TestContext.Current.CancellationToken));
+
+        Assert.Contains("key", ex.Message);
     }
 
     private static T Take<T>(BlockingCollection<T> from)

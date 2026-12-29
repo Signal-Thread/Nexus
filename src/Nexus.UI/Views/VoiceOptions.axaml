@@ -17,6 +17,21 @@
       </StackPanel>
     </StackPanel>
 
+    <StackPanel x:Name="AzurePanel" Spacing="8" IsVisible="False">
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBox x:Name="AzureKeyBox" PlaceholderText="Azure Speech key" PasswordChar="●" MaxLength="200" TextChanged="OnAzureChanged"
+                 AutomationProperties.Name="Azure Speech key" />
+        <CheckBox x:Name="RevealAzureKey" Grid.Column="1" Content="Show" Margin="10,0,0,0" Foreground="{StaticResource InkDim}"
+                  IsCheckedChanged="OnRevealAzureKeyChanged" AutomationProperties.Name="Show the Azure Speech key" />
+      </Grid>
+      <TextBox x:Name="AzureRegionBox" PlaceholderText="Region (eastus) or endpoint" MaxLength="200" TextChanged="OnAzureChanged"
+               AutomationProperties.Name="Azure region or endpoint" />
+      <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
+        <Button x:Name="LoadVoicesButton" Content="Check the key and list the voices" Click="OnLoadVoices" Padding="10,6" />
+        <Button x:Name="AzurePortalButton" Content="Create a key in the Azure portal ↗" Click="OnOpenAzurePortal" Padding="10,6" />
+      </WrapPanel>
+    </StackPanel>
+
     <TextBlock x:Name="VoiceLabel" Text="VOICE" Foreground="{StaticResource Ink}" FontSize="12" />
     <ComboBox x:Name="VoiceCombo" HorizontalAlignment="Stretch" SelectionChanged="OnVoiceChanged"
               AutomationProperties.LabeledBy="{Binding #VoiceLabel}" />

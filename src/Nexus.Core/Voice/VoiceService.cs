@@ -6,12 +6,13 @@ using Nexus.Core.Telemetry;
 namespace Nexus.Core.Voice;
 
 /// <summary>
-/// Speaks callouts with the engine the user chose. When Phonon fails, the callout is spoken by the operating
-/// system's voice instead (where there is one), so a missing file or a crash never swallows a warning.
+/// Speaks callouts with the engine the user chose. When Phonon or Azure fails, the callout is spoken by the operating
+/// system's voice instead (where there is one), so a missing file, a crash or a lost connection never swallows a warning.
 /// </summary>
 public sealed class VoiceService
 {
     private const int MaxWaiting = 8;
+    private const string AzureArea = "Voice: Azure key";
     private static readonly TimeSpan SynthesisTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan Stale = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan RetryAfter = TimeSpan.FromMinutes(1);
@@ -19,6 +20,7 @@ public sealed class VoiceService
     private readonly IVoice _system;
     private readonly IReadOnlyDictionary<VoiceEngine, ISpeechEngine> _engines;
     private readonly IClipPlayer _player;
+    private readonly AzureSpeech? _azure;
     private readonly Action<Action> _postSystem;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _speaking = new(1, 1);
@@ -29,14 +31,15 @@ public sealed class VoiceService
     private const int MaxRemembered = 32;
     private readonly ConcurrentDictionary<(VoiceEngine Engine, string? Voice, string Text), SpeechClip> _remembered = new();
 
-    private volatile Choice _choice = new(VoiceEngine.System, null, null, 100);
+    private volatile Choice _choice = new(VoiceEngine.System, null, null, null, 100);
     private Choice? _failedChoice; // only touched by the reader, with _failedAt
     private long _failedAt;
 
-    private sealed record Choice(VoiceEngine Engine, string? Voice, string? SystemVoice, int Volume)
+    private sealed record Choice(VoiceEngine Engine, string? Voice, AzureAccount? Azure, string? SystemVoice, int Volume)
     {
         public static Choice From(VoiceSettings settings)
-            => new(settings.Engine, settings.VoiceFor(settings.Engine), settings.VoiceName, Math.Clamp(settings.Volume, 0, 100));
+            => new(settings.Engine, settings.VoiceFor(settings.Engine),
+                settings.Engine == VoiceEngine.Azure ? settings.AzureAccount() : null, settings.VoiceName, Math.Clamp(settings.Volume, 0, 100));
     }
 
     private readonly record struct Callout(string Text, long QueuedAt);
@@ -45,14 +48,16 @@ public sealed class VoiceService
     /// <param name="engines">The other engines.</param>
     /// <param name="player">Plays what they produce.</param>
     /// <param name="postSystem">Runs a call to <paramref name="system"/> on the thread that created it.</param>
+    /// <param name="azure">Azure Speech, which needs an account and so isn't one of <paramref name="engines"/>; null leaves it out.</param>
     /// <param name="clock">The time; the system's by default.</param>
     public VoiceService(IVoice system, IReadOnlyDictionary<VoiceEngine, ISpeechEngine> engines, IClipPlayer player,
-        Action<Action> postSystem, TimeProvider? clock = null)
+        Action<Action> postSystem, AzureSpeech? azure = null, TimeProvider? clock = null)
     {
         _system = system;
         _engines = engines;
         _player = player;
         _postSystem = postSystem;
+        _azure = azure;
         _clock = clock ?? TimeProvider.System;
         Task.Run(SpeakQueuedAsync);
     }
@@ -60,15 +65,19 @@ public sealed class VoiceService
     /// <summary>The Phonon download, or null when this app was built without it.</summary>
     public PhononPack? Phonon => (_engines.GetValueOrDefault(VoiceEngine.Phonon) as PhononSpeechEngine)?.Pack;
 
-    /// <summary>Whether <paramref name="engine"/> can work on this PC (Phonon may still need its download).</summary>
+    /// <summary>Azure Speech, or null when this app was built without it.</summary>
+    public AzureSpeech? Azure => _azure;
+
+    /// <summary>Whether <paramref name="engine"/> can work on this PC (Phonon may still need its download, Azure its key).</summary>
     public bool IsSupported(VoiceEngine engine) => engine switch
     {
         VoiceEngine.System => _system.IsAvailable,
         VoiceEngine.Phonon => _player.IsAvailable && Phonon is { IsSupported: true },
+        VoiceEngine.Azure => _player.IsAvailable && _azure is not null,
         _ => _player.IsAvailable && _engines.ContainsKey(engine),
     };
 
-    /// <summary>The voices <paramref name="engine"/> has.</summary>
+    /// <summary>The voices <paramref name="engine"/> has on this PC. Azure's are online: see <see cref="AzureSpeech.VoicesFor"/>.</summary>
     public IReadOnlyList<string> VoicesFor(VoiceEngine engine)
         => engine == VoiceEngine.System ? _system.AvailableVoices : _engines.GetValueOrDefault(engine)?.Voices ?? [];
 
@@ -112,19 +121,24 @@ public sealed class VoiceService
 
             // Don't make every callout wait for an engine that failed a moment ago.
             var down = _system.IsAvailable && choice == _failedChoice && _clock.GetElapsedTime(_failedAt) < RetryAfter;
-            // Not downloaded yet is the user's choice, shown in the settings: not a failure to report on every callout.
-            var ready = _engines.GetValueOrDefault(choice.Engine) is not { IsReady: false };
+            // Not downloaded yet, or no key yet, is the user's choice, shown in the settings: not a failure to report on every callout.
+            var ready = choice.Engine == VoiceEngine.Azure ? choice.Azure is not null : _engines.GetValueOrDefault(choice.Engine) is not { IsReady: false };
             if (ready && !down && choice.Engine != VoiceEngine.System)
             {
                 try
                 {
                     await SpeakWithEngineAsync(callout.Text, choice, CancellationToken.None).ConfigureAwait(false);
                     _failedChoice = null;
+                    if (choice.Engine == VoiceEngine.Azure) UserPrompts.Clear(AzureArea);
                     continue;
                 }
                 catch (Exception ex)
                 {
-                    Failures.Report($"Voice: speak with {choice.Engine}", ex);
+                    // Only the user can put a refused key right, and callouts are the only thing that shows it.
+                    if (choice.Engine == VoiceEngine.Azure && FailureClassifier.Classify(ex) == FailureKind.UserAction)
+                        Failures.Prompt(AzureArea, $"Callouts can't use the Azure voice. {ex.Message} You can change it in Settings.", ex);
+                    else
+                        Failures.Report($"Voice: speak with {choice.Engine}", ex);
                     _failedChoice = choice;
                     _failedAt = _clock.GetTimestamp();
                 }
@@ -135,13 +149,10 @@ public sealed class VoiceService
 
     private async Task SpeakWithEngineAsync(string text, Choice choice, CancellationToken ct)
     {
-        if (!_engines.TryGetValue(choice.Engine, out var engine))
-            throw new PlatformNotSupportedException($"No {choice.Engine} voice in this app.");
-
         var key = (choice.Engine, choice.Voice, text);
         if (!_remembered.TryGetValue(key, out var clip))
         {
-            clip = await SynthesizeAsync(engine, text, choice.Voice, ct).ConfigureAwait(false);
+            clip = await SynthesizeAsync(text, choice, ct).ConfigureAwait(false);
             if (_remembered.Count >= MaxRemembered) _remembered.Clear();
             _remembered[key] = clip;
         }
@@ -151,13 +162,20 @@ public sealed class VoiceService
         finally { _speaking.Release(); }
     }
 
-    private static async Task<SpeechClip> SynthesizeAsync(ISpeechEngine engine, string text, string? voice, CancellationToken ct)
+    private async Task<SpeechClip> SynthesizeAsync(string text, Choice choice, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(SynthesisTimeout);
         try
         {
-            return await engine.SynthesizeAsync(text, voice, timeout.Token).ConfigureAwait(false);
+            if (choice.Engine == VoiceEngine.Azure && _azure is not null)
+            {
+                var account = choice.Azure ?? throw new InvalidOperationException("Enter your Azure Speech key and its region first.");
+                return await _azure.SynthesizeAsync(account, text, choice.Voice, timeout.Token).ConfigureAwait(false);
+            }
+            if (!_engines.TryGetValue(choice.Engine, out var engine))
+                throw new PlatformNotSupportedException($"No {choice.Engine} voice in this app.");
+            return await engine.SynthesizeAsync(text, choice.Voice, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

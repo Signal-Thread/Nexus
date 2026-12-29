@@ -22,10 +22,23 @@ public sealed class VoiceSettings
     /// <summary>Chosen Phonon voice, or null for the default.</summary>
     public string? PhononVoice { get; set; }
 
+    /// <summary>Chosen Azure voice (its short name, "en-GB-RyanNeural"), or null for the default.</summary>
+    public string? AzureVoice { get; set; }
+
+    /// <summary>The user's own Azure Speech key. A secret, kept in the settings file like the apps' other keys.</summary>
+    public string? AzureKey { get; set; }
+
+    /// <summary>The region or the endpoint of the resource <see cref="AzureKey"/> belongs to.</summary>
+    public string? AzureRegion { get; set; }
+
+    /// <summary>The Azure Speech resource entered here, or null while the key or the region is missing or can't be right.</summary>
+    public AzureAccount? AzureAccount() => Nexus.Core.Voice.AzureAccount.From(AzureKey, AzureRegion);
+
     /// <summary>The voice chosen for <paramref name="engine"/>, or null for its default.</summary>
     public string? VoiceFor(VoiceEngine engine) => engine switch
     {
         VoiceEngine.Phonon => PhononVoice,
+        VoiceEngine.Azure => AzureVoice,
         _ => VoiceName,
     };
 
@@ -35,17 +48,21 @@ public sealed class VoiceSettings
         switch (engine)
         {
             case VoiceEngine.Phonon: PhononVoice = name; break;
+            case VoiceEngine.Azure: AzureVoice = name; break;
             default: VoiceName = name; break;
         }
     }
 
-    /// <summary>Take over who speaks and how loud (the engine, each engine's voice, the volume), but not what is spoken.</summary>
+    /// <summary>Take over who speaks and how loud (the engine, each engine's voice, the Azure key, the volume), but not what is spoken.</summary>
     public void CopyVoiceFrom(VoiceSettings other)
     {
         ArgumentNullException.ThrowIfNull(other);
         Engine = other.Engine;
         VoiceName = other.VoiceName;
         PhononVoice = other.PhononVoice;
+        AzureVoice = other.AzureVoice;
+        AzureKey = other.AzureKey;
+        AzureRegion = other.AzureRegion;
         Volume = Math.Clamp(other.Volume, 0, 100);
     }
 

@@ -212,7 +212,8 @@ public abstract class CrashReporter : IDisposable
     }
 
     private PiiScrubber BuildScrubber()
-        => new([Environment.UserName, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)], () => SensitiveValues(_settings));
+        => new([Environment.UserName, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)],
+            () => SensitiveValues(_settings).Append(_settings?.Voice?.AzureKey));
 
     // Sentry's own integrations capture unhandled and unobserved exceptions too, without going through
     // OnFailure / CaptureCrash, so this is the one place every outgoing event passes: an event for an
