@@ -252,7 +252,10 @@ public sealed class FallbackSecretStoreTests : IDisposable
     {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
         Assert.Equal(SecretOutcome.Ok, Store(withOs: false).TryWrite(Name, Value));
-        var damaged = $"""{"Secrets":{"{{Name}}":"{{Value}}","other":"made-up-value-2" """;
+        var damaged = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Secrets = new Dictionary<string, string> { [Name] = Value, ["other"] = "made-up-value-2" },
+        })[..^2];
         File.WriteAllText(FilePath, damaged);
         _os.Values[Name] = "older-protected-value";
         var reported = new List<string>();
