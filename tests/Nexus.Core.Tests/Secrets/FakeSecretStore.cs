@@ -27,7 +27,7 @@ internal sealed class FakeSecretStore : ISecretStore
             : Values.TryGetValue(name, out var value) ? SecretReadResult.Found(value)
             : SecretReadResult.Absent;
 
-    public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false)
+    public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false, bool allowUnencrypted = false)
     {
         Writes++;
         if (State != SecretOutcome.Ok) return State;

@@ -144,10 +144,15 @@ public abstract partial class SettingsFileStore
         catch (FileNotFoundException) { return false; }
         catch (DirectoryNotFoundException) { return false; }
         if (HoldsSecret(bytes, []) is not null) return false;
+        QuarantineBackup();
+        return true;
+    }
+
+    private void QuarantineBackup()
+    {
         var quarantine = $"{_path}.corrupt-backup-{Guid.NewGuid():N}";
         File.Move(BackupPath, quarantine);
         RestrictToOwner(quarantine);
-        return true;
     }
 
     /// <summary>One step of the clean-up, so that a file in use does not keep the others from being cleaned.</summary>
@@ -263,8 +268,14 @@ public abstract partial class SettingsFileStore
                 return new(pending, StaleCopyCleanup.NotMigrated) { RecoveryRequired = _backupRecoveryNames };
             }
 
-            if (moved.Count > 0 && !TrySave(settings))
+            // Every secret of a backup is settled here, so the saved file counts as current again.
+            var recovered = _loadedFromBackup;
+            _loadedFromBackup = false;
+            if ((moved.Count > 0 || recovered) && !TrySave(settings))
+            {
+                _loadedFromBackup = recovered;
                 foreach (var secret in moved) pending[secret.Name] = SecretOutcome.Ok;
+            }
 
             var verified = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             bool IsSecured(string path)

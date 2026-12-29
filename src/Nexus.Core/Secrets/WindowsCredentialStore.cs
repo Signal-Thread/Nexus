@@ -45,7 +45,7 @@ internal sealed class WindowsCredentialStore(string app) : ISecretStore
     }
 
     /// <inheritdoc/>
-    public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false)
+    public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false, bool allowUnencrypted = false)
     {
         if (!SecretStores.CanStoreValue(value)) return SecretOutcome.Failed;
         var blob = Encoding.UTF8.GetBytes(value);

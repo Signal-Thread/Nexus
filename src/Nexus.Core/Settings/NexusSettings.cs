@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Nexus.Core.Settings;
 
 /// <summary>
@@ -35,6 +37,13 @@ public class NexusSettings
     /// maps to nothing outside this machine — it is not derived from the player or the OS user.
     /// </summary>
     public string InstallId { get; set; } = "";
+
+    /// <summary>
+    /// Set by <see cref="SettingsFileStore"/> while the document descends from a backup whose old plaintext secrets are not
+    /// settled yet. Kept in the file, because any save would otherwise make those look current at the next start.
+    /// </summary>
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    internal bool RecoveredFromBackup { get; set; }
 
     /// <summary>The in-game HUD overlay's on/off state.</summary>
     public OverlaySettings Overlay { get; set; } = new();

@@ -30,10 +30,22 @@ public interface ISecretStore
     /// <param name="name">Its name.</param>
     /// <param name="value">Its value; not empty (delete it instead).</param>
     /// <param name="mayPrompt">See the remarks on <see cref="ISecretStore"/>.</param>
-    SecretOutcome TryWrite(string name, string value, bool mayPrompt = false);
+    /// <param name="allowUnencrypted">
+    /// The user agreed to an unencrypted file for this secret, after <see cref="SecretOutcome.WouldBeUnencrypted"/>. Only
+    /// used when there is no credential store; a locked one still refuses.
+    /// </param>
+    SecretOutcome TryWrite(string name, string value, bool mayPrompt = false, bool allowUnencrypted = false);
 
     /// <summary>Removes one secret. <see cref="SecretOutcome.Ok"/> means it is not there any more, including when it never was.</summary>
     SecretOutcome TryDelete(string name, bool mayPrompt = false);
+
+    /// <summary>
+    /// Deletes a damaged fallback file, which blocks every other call until then, for a user who agreed to lose the
+    /// secrets in it. A secret whose newer value was in the file may go back to the older one in the credential store.
+    /// <see cref="SecretOutcome.Ok"/> without a change when the file is healthy or absent; a file that merely cannot be
+    /// opened is left alone and <see cref="SecretOutcome.Failed"/>.
+    /// </summary>
+    SecretOutcome ResetDamagedFile() => SecretOutcome.Ok;
 }
 
 /// <summary>How an <see cref="ISecretStore"/> call ended.</summary>
@@ -50,6 +62,12 @@ public enum SecretOutcome
 
     /// <summary>Anything else: it did not answer in time, refused, or the disk failed. Already reported.</summary>
     Failed,
+
+    /// <summary>
+    /// Nothing was saved: this computer had a working credential store, it is gone, and only an unencrypted file is left.
+    /// Ask the user, then write again with <c>allowUnencrypted</c>, or wait until the store is back.
+    /// </summary>
+    WouldBeUnencrypted,
 }
 
 /// <summary>What <see cref="ISecretStore.Read"/> learned.</summary>

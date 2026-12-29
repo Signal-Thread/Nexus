@@ -396,4 +396,89 @@ public sealed class SettingsSecretMigrationTests : IDisposable
         Assert.Empty(FilesWithSecrets);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Settings_saved_before_the_migration_are_still_known_to_come_from_a_backup_after_a_restart(bool protectedValue)
+    {
+        WriteOld(BackupPath, "older");
+        File.WriteAllText(SettingsPath, "not json");
+        if (protectedValue) _secrets.Values["token"] = _secrets.Values["passphrase"] = "newer";
+        // Any other owner of the settings (a volume change) can save first, and the app can close before it migrates.
+        var store = new SettingsFileStore<AppSettings>(SettingsPath);
+        Assert.True(store.TrySave(store.Load()));
+
+        var (settings, result) = Start();
+
+        Assert.Equal(protectedValue, result.IsComplete);
+        Assert.Equal(protectedValue ? [] : ["token", "passphrase"], result.RecoveryRequired);
+        Assert.Equal(0, _secrets.Writes);
+        Assert.Null(settings.Online.Token);
+    }
+
+    [Fact]
+    public void Secrets_that_would_become_an_unencrypted_file_stay_put_until_the_user_agrees()
+    {
+        var store = new FallbackSecretStore(_secrets, Path.Combine(_root, "store", "secrets.json"));
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite("another", "made-up-other"));
+        _secrets.State = SecretOutcome.NotAvailable;
+        SecretMigrationResult Migrate()
+        {
+            var file = new SettingsFileStore<AppSettings>(SettingsPath);
+            return file.MigrateSecrets(file.Load(), store, Legacy);
+        }
+
+        Assert.Equal(SecretOutcome.WouldBeUnencrypted, Migrate().Pending["token"]);
+        Assert.Equal(["settings.json"], FilesWithSecrets);
+
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite("token", Token, allowUnencrypted: true));
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite("passphrase", Phrase, allowUnencrypted: true));
+        Assert.True(Migrate().IsComplete);
+        Assert.Equal(Token, store.Read("token").Value);
+        Assert.Empty(FilesWithSecrets);
+    }
+
+    [Fact]
+    public void Once_a_recovery_is_resolved_the_settings_file_is_authoritative_again()
+    {
+        WriteOld(BackupPath, "older");
+        File.Delete(SettingsPath);
+        _secrets.Values["token"] = _secrets.Values["passphrase"] = "newer";
+        Assert.True(Start().Result.IsComplete);
+
+        // An older version of the app puts a value back.
+        var store = new SettingsFileStore<AppSettings>(SettingsPath);
+        var settings = store.Load();
+        settings.Online.Token = Token;
+        Assert.True(store.TrySave(settings));
+
+        Assert.True(Start().Result.IsComplete);
+        Assert.Equal(Token, _secrets.Values["token"]);
+    }
+
+    [Fact]
+    public void A_backup_without_secrets_completes_the_recovery()
+    {
+        File.WriteAllText(BackupPath, """{"InstallId":"abc","Theme":"older"}""");
+        File.Delete(SettingsPath);
+
+        Assert.True(Start().Result.IsComplete);
+        Assert.Equal("older", new SettingsFileStore<AppSettings>(SettingsPath).Load().Theme);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_backup_that_is_JSON_but_cannot_be_loaded_keeps_its_only_credential_copy(bool corrupt)
+    {
+        var unusable = $$"""{"InstallId":"abc","Theme":5,"Passphrase":"{{Phrase}}"}""";
+        File.WriteAllText(BackupPath, unusable);
+        if (corrupt) File.WriteAllText(SettingsPath, "not json");
+        else File.Delete(SettingsPath);
+
+        Assert.Equal(StaleCopyCleanup.Incomplete, Start().Result.StaleCopies);
+
+        var preserved = Assert.Single(Directory.GetFiles(_root, "settings.json.corrupt-backup-*"));
+        Assert.Equal(unusable, File.ReadAllText(preserved));
+    }
 }

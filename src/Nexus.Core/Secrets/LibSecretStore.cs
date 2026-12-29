@@ -82,7 +82,7 @@ internal sealed class LibSecretStore(string app) : ISecretStore
     }
 
     /// <inheritdoc/>
-    public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false)
+    public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false, bool allowUnencrypted = false)
         => TryWrite(name, value, mayPrompt, SecretDeadline.Start(mayPrompt));
 
     internal SecretOutcome TryWrite(string name, string value, bool mayPrompt, SecretDeadline deadline)
