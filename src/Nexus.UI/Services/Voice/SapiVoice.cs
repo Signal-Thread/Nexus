@@ -15,6 +15,8 @@ public sealed class SapiVoice : IVoice, IDisposable
 {
     // SVSFlagsAsync: Speak() returns immediately and plays on a worker thread inside SAPI.
     private const int SvsFlagsAsync = 1;
+    // SVSFPurgeBeforeSpeak: drops what is playing and queued. With nothing to say, that is SAPI's way to stop.
+    private const int SvsfPurgeBeforeSpeak = 2;
 
     private readonly object? _voice;
     private readonly List<string> _voiceNames = new();
@@ -100,6 +102,13 @@ public sealed class SapiVoice : IVoice, IDisposable
         if (_voice is null || string.IsNullOrWhiteSpace(text)) return;
         try { ((dynamic)_voice).Speak(text, SvsFlagsAsync); }
         catch (Exception ex) { Failures.Report("Voice: speak", ex); /* best-effort — a missed callout is not worth surfacing an error over */ }
+    }
+
+    public void Stop()
+    {
+        if (_voice is null) return;
+        try { ((dynamic)_voice).Speak("", SvsFlagsAsync | SvsfPurgeBeforeSpeak); }
+        catch (Exception ex) { Failures.Report("Voice: stop", ex); /* best-effort: what SAPI already has finishes */ }
     }
 
     public void Dispose()

@@ -8,6 +8,8 @@ namespace Nexus.Core.Voice;
 /// <summary>
 /// Speaks callouts with the engine the user chose. When Phonon fails, the callout is spoken by the operating
 /// system's voice instead (where there is one), so a missing file or a crash never swallows a warning.
+/// Turning callouts off ends a period: whatever was said during it stops or is dropped, wherever it had got to, and
+/// turning them on again starts a new one.
 /// </summary>
 public sealed class VoiceService
 {
@@ -30,6 +32,8 @@ public sealed class VoiceService
     private readonly ConcurrentDictionary<(VoiceEngine Engine, string? Voice, string Text), SpeechClip> _remembered = new();
 
     private volatile Choice _choice = new(VoiceEngine.System, null, null, 100);
+    private readonly Lock _configuring = new();
+    private volatile CancellationTokenSource? _period; // null while callouts are off
     private Choice? _failedChoice; // only touched by the reader, with _failedAt
     private long _failedAt;
 
@@ -39,7 +43,10 @@ public sealed class VoiceService
             => new(settings.Engine, settings.VoiceFor(settings.Engine), settings.VoiceName, Math.Clamp(settings.Volume, 0, 100));
     }
 
-    private readonly record struct Callout(string Text, long QueuedAt);
+    /// <param name="Text">What to say.</param>
+    /// <param name="QueuedAt">When it was said.</param>
+    /// <param name="Period">Cancelled once callouts are turned off.</param>
+    private readonly record struct Callout(string Text, long QueuedAt, CancellationToken Period);
 
     /// <param name="system">The operating system's voice; also what speaks when another engine fails.</param>
     /// <param name="engines">The other engines.</param>
@@ -72,30 +79,56 @@ public sealed class VoiceService
     public IReadOnlyList<string> VoicesFor(VoiceEngine engine)
         => engine == VoiceEngine.System ? _system.AvailableVoices : _engines.GetValueOrDefault(engine)?.Voices ?? [];
 
-    /// <summary>Use these settings from the next callout on.</summary>
+    /// <summary>
+    /// Use these settings from the next callout on. With callouts off (<see cref="VoiceSettings.Enabled"/>), the ones
+    /// being spoken or waiting are stopped too, and they don't come back when callouts are turned on again.
+    /// </summary>
     public void Configure(VoiceSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        _choice = Choice.From(settings);
+        CancellationTokenSource? ended = null;
+        lock (_configuring)
+        {
+            _choice = Choice.From(settings);
+            if (settings.Enabled) _period ??= new CancellationTokenSource();
+            else (ended, _period) = (_period, null);
+        }
+        if (ended is null) return;
+
+        // Cancelled when this returns, but what that sets off (stopping programs, deleting files) stays off this thread.
+        var stopping = ended.CancelAsync();
+        Task.Run(() => FinishStoppingAsync(stopping)); // reports its own failures
+        if (_system.IsAvailable) _postSystem(_system.Stop);
     }
 
-    /// <summary>Say <paramref name="text"/>, after whatever is already waiting. Returns at once and never throws.</summary>
+    private async Task FinishStoppingAsync(Task stopping)
+    {
+        try { await stopping.ConfigureAwait(false); }
+        catch (Exception ex) { Failures.Report("Voice: stop callouts", ex); }
+        Phonon?.WorkFiles.Purge();
+    }
+
+    /// <summary>
+    /// Say <paramref name="text"/>, after whatever is already waiting. Returns at once and never throws. Says nothing
+    /// while callouts are off.
+    /// </summary>
     public void Speak(string text)
     {
-        if (string.IsNullOrWhiteSpace(text)) return;
-        if (_choice.Engine == VoiceEngine.System) SpeakWithSystem(text, _choice.Voice, _choice.Volume);
-        else _queue.Writer.TryWrite(new Callout(text, _clock.GetTimestamp()));
+        if (string.IsNullOrWhiteSpace(text) || _period is not { } period) return;
+        var choice = _choice;
+        if (choice.Engine == VoiceEngine.System) SpeakWithSystem(text, choice.Voice, choice.Volume, period.Token);
+        else _queue.Writer.TryWrite(new Callout(text, _clock.GetTimestamp(), period.Token));
     }
 
     /// <summary>
     /// Try <paramref name="settings"/> without keeping them. Unlike <see cref="Speak"/> it doesn't fall back to another
-    /// voice: it throws what went wrong, for the settings window to show.
+    /// voice: it throws what went wrong, for the settings window to show. It speaks also while callouts are off.
     /// </summary>
     public async Task TestAsync(string text, VoiceSettings settings, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(settings);
         var choice = Choice.From(settings);
-        if (choice.Engine == VoiceEngine.System) SpeakWithSystem(text, choice.Voice, choice.Volume);
+        if (choice.Engine == VoiceEngine.System) SpeakWithSystem(text, choice.Voice, choice.Volume, ct);
         else
         {
             _remembered.TryRemove((choice.Engine, choice.Voice, text), out _); // a test is a real one
@@ -105,8 +138,10 @@ public sealed class VoiceService
 
     private async Task SpeakQueuedAsync()
     {
+        Phonon?.WorkFiles.Purge(); // what a crash left must go even if nothing is ever said
         await foreach (var callout in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
+            if (callout.Period.IsCancellationRequested) continue;
             if (_clock.GetElapsedTime(callout.QueuedAt) > Stale) continue; // old news by now
             var choice = _choice;
 
@@ -118,18 +153,23 @@ public sealed class VoiceService
             {
                 try
                 {
-                    await SpeakWithEngineAsync(callout.Text, choice, CancellationToken.None).ConfigureAwait(false);
+                    await SpeakWithEngineAsync(callout.Text, choice, callout.Period).ConfigureAwait(false);
                     _failedChoice = null;
                     continue;
+                }
+                catch (OperationCanceledException) when (callout.Period.IsCancellationRequested)
+                {
+                    continue; // callouts were turned off
                 }
                 catch (Exception ex)
                 {
                     Failures.Report($"Voice: speak with {choice.Engine}", ex);
+                    if (callout.Period.IsCancellationRequested) continue; // nobody waits for it: no other voice, no rest
                     _failedChoice = choice;
                     _failedAt = _clock.GetTimestamp();
                 }
             }
-            SpeakWithSystem(callout.Text, choice.SystemVoice, choice.Volume);
+            SpeakWithSystem(callout.Text, choice.SystemVoice, choice.Volume, callout.Period);
         }
     }
 
@@ -165,11 +205,12 @@ public sealed class VoiceService
         }
     }
 
-    private void SpeakWithSystem(string text, string? voice, int volume)
+    private void SpeakWithSystem(string text, string? voice, int volume, CancellationToken ct)
     {
         if (!_system.IsAvailable) return;
         _postSystem(() =>
         {
+            if (ct.IsCancellationRequested) return; // turned off before its turn on this thread
             _system.SetVoice(voice);
             _system.SetVolume(volume);
             _system.Speak(text);

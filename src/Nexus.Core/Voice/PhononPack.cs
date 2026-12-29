@@ -46,6 +46,7 @@ public sealed class PhononPack
         // The version is in the name, so an app update that moves to newer files asks for them instead of mixing the two.
         _root = Path.Combine(folder, "phonon-" + PhononFiles.Version);
         WorkDirectory = Path.Combine(folder, "speaking");
+        WorkFiles = new PhononWorkFiles(WorkDirectory);
         _http = http;
         _runtime = runtime;
         _model = model;
@@ -73,6 +74,9 @@ public sealed class PhononPack
 
     /// <summary>Where the text and audio of the callout being spoken are, for as long as that takes.</summary>
     internal string WorkDirectory { get; }
+
+    /// <summary>What is in <see cref="WorkDirectory"/>.</summary>
+    internal PhononWorkFiles WorkFiles { get; }
 
     private static string ProgramName => OperatingSystem.IsWindows() ? "ptts.exe" : "ptts";
 
@@ -222,9 +226,13 @@ public sealed class PhononPack
         }
     }
 
-    /// <summary>Delete the downloaded files. Fails without touching them while a callout is being made.</summary>
+    /// <summary>
+    /// Delete the downloaded files, and any callout's text and audio left behind by a crash. Fails without touching the
+    /// download while a callout is being made.
+    /// </summary>
     public void Remove()
     {
+        WorkFiles.Purge();
         // Renamed first: Windows refuses that while the program runs, and deleting would stop halfway through.
         var removed = _root + ".removed";
         DeleteFolder(removed);
