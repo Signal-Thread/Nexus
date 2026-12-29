@@ -272,7 +272,7 @@ public sealed class SettingsSecretMigrationTests : IDisposable
     [Fact]
     public void A_backup_missing_install_id_is_not_promoted_to_authoritative_plaintext()
     {
-        File.WriteAllText(BackupPath, $$"""{"Online":{"Token":"{{Token}}"}}""");
+        File.WriteAllText(BackupPath, JsonSerializer.Serialize(new { Online = new { Token } }));
         File.Delete(SettingsPath);
 
         var (settings, result) = Start();

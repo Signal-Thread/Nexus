@@ -26,7 +26,7 @@ public sealed record SecretMigrationResult(IReadOnlyDictionary<string, SecretOut
     /// <summary>Ambiguous legacy credentials from a backup, cleared in memory but preserved on disk until recovery is resolved.</summary>
     public IReadOnlyCollection<string> RecoveryRequired { get; init; } = [];
 
-    /// <summary>No plaintext secret is known to be left in the app's files.</summary>
+    /// <summary>No legacy plaintext setting is known to remain; see ISecretStore.IsEncrypted for destination protection.</summary>
     public bool IsComplete => RecoveryRequired.Count == 0 && Pending.Count == 0 && StaleCopies == StaleCopyCleanup.Clean;
 }
 
