@@ -417,6 +417,28 @@ public sealed class SettingsSecretMigrationTests : IDisposable
     }
 
     [Fact]
+    public void Secrets_that_would_become_an_unencrypted_file_stay_put_until_the_user_agrees()
+    {
+        var store = new FallbackSecretStore(_secrets, Path.Combine(_root, "store", "secrets.json"));
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite("another", "made-up-other"));
+        _secrets.State = SecretOutcome.NotAvailable;
+        SecretMigrationResult Migrate()
+        {
+            var file = new SettingsFileStore<AppSettings>(SettingsPath);
+            return file.MigrateSecrets(file.Load(), store, Legacy);
+        }
+
+        Assert.Equal(SecretOutcome.WouldBeUnencrypted, Migrate().Pending["token"]);
+        Assert.Equal(["settings.json"], FilesWithSecrets);
+
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite("token", Token, allowUnencrypted: true));
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite("passphrase", Phrase, allowUnencrypted: true));
+        Assert.True(Migrate().IsComplete);
+        Assert.Equal(Token, store.Read("token").Value);
+        Assert.Empty(FilesWithSecrets);
+    }
+
+    [Fact]
     public void Once_a_recovery_is_resolved_the_settings_file_is_authoritative_again()
     {
         WriteOld(BackupPath, "older");

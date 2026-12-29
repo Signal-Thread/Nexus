@@ -211,7 +211,7 @@ public sealed class FallbackSecretStoreTests : IDisposable
         Store().TryWrite(Name, "made-up-old");
         _os.State = SecretOutcome.NotAvailable;
         var store = Store();
-        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, Value));
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, Value, allowUnencrypted: true));
         Assert.False(store.IsEncrypted);
 
         _os.State = SecretOutcome.Ok;
@@ -230,7 +230,7 @@ public sealed class FallbackSecretStoreTests : IDisposable
     {
         Store().TryWrite(Name, "made-up-old");
         _os.State = SecretOutcome.NotAvailable;
-        Store().TryWrite(Name, Value);
+        Store().TryWrite(Name, Value, allowUnencrypted: true);
         _os.State = SecretOutcome.Locked;
 
         Assert.Equal(SecretOutcome.Locked, Store().TryDelete(Name));
@@ -411,6 +411,120 @@ public sealed class FallbackSecretStoreTests : IDisposable
             Assert.True(read.Elapsed < TimeSpan.FromSeconds(9));
         }
         finally { release.Set(); await first; }
+    }
+
+    [Fact]
+    public void A_store_that_worked_before_and_is_gone_is_not_silently_replaced_by_the_file()
+    {
+        Store().TryWrite(Name, "made-up-old");
+        var before = File.ReadAllBytes(FilePath);
+        _os.State = SecretOutcome.NotAvailable;
+        var store = Store();
+
+        Assert.Equal(SecretOutcome.WouldBeUnencrypted, store.TryWrite(Name, Value));
+        Assert.Equal(SecretOutcome.WouldBeUnencrypted, store.TryWrite("other", Value));
+
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
+        Assert.Equal(SecretReadStatus.Unavailable, store.Read(Name).Status);
+        Assert.Equal(SecretReadStatus.Absent, store.Read("other").Status);
+        Assert.False(store.IsEncrypted);
+        Assert.Contains("the fake store", store.Description);
+        Assert.Contains("not available", store.Description);
+        Assert.DoesNotContain("unencrypted", store.Description);
+    }
+
+    [Fact]
+    public void An_unencrypted_file_is_allowed_for_one_secret_at_a_time_and_covers_its_later_values()
+    {
+        Store().TryWrite("in-store", "made-up-old");
+        _os.State = SecretOutcome.NotAvailable;
+        var store = Store();
+
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, Value, allowUnencrypted: true));
+        Assert.Contains("unencrypted", store.Description);
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, "made-up-value-2"));
+        Assert.Equal(SecretOutcome.WouldBeUnencrypted, store.TryWrite("other", Value));
+
+        Assert.Equal("made-up-value-2", store.Read(Name).Value);
+        Assert.DoesNotContain(Value, File.ReadAllText(FilePath));
+    }
+
+    [Fact]
+    public void A_computer_that_never_had_a_credential_store_uses_the_file_and_says_so()
+    {
+        _os.State = SecretOutcome.NotAvailable;
+        var store = Store();
+
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, Value));
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite("other", Value));
+
+        Assert.False(store.IsEncrypted);
+        Assert.Contains("unencrypted", store.Description);
+    }
+
+    [Theory]
+    [InlineData(SecretOutcome.Locked)]
+    [InlineData(SecretOutcome.Failed)]
+    public void Allowing_an_unencrypted_file_does_not_bypass_a_store_that_is_there(SecretOutcome state)
+    {
+        _os.State = state;
+        Assert.Equal(state, Store().TryWrite(Name, Value, allowUnencrypted: true));
+        if (File.Exists(FilePath)) Assert.DoesNotContain(Value, File.ReadAllText(FilePath));
+    }
+
+    [Fact]
+    public void Only_an_explicit_reset_removes_a_damaged_file_and_the_store_works_again()
+    {
+        Assert.Equal(SecretOutcome.Ok, Store().TryWrite("in-store", "made-up-old"));
+        File.WriteAllText(FilePath, $$"""{"Secrets":{"{{Name}}":"{{Value}}",""");
+        File.WriteAllText(FilePath + ".tmp", Value);
+        ISecretStore store = Store();
+        Assert.Equal(SecretOutcome.Failed, store.TryWrite(Name, "replacement"));
+
+        Assert.Equal(SecretOutcome.Ok, store.ResetDamagedFile());
+
+        Assert.Empty(Files);
+        Assert.Equal("made-up-old", store.Read("in-store").Value);
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, "replacement"));
+        Assert.Equal("replacement", store.Read(Name).Value);
+    }
+
+    [Fact]
+    public void A_reset_leaves_a_file_that_is_healthy_or_only_in_use_alone()
+    {
+        ISecretStore store = Store(withOs: false);
+        Assert.Equal(SecretOutcome.Ok, store.ResetDamagedFile());
+        store.TryWrite(Name, Value);
+        Assert.Equal(SecretOutcome.Ok, store.ResetDamagedFile());
+
+        using (new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert.Equal(SecretOutcome.Failed, store.ResetDamagedFile());
+
+        Assert.Equal(Value, store.Read(Name).Value);
+    }
+
+    [Fact]
+    public void A_folder_that_cannot_be_searched_is_unavailable_not_absent()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+        {
+            Assert.Skip("Unix folder permissions, which do not hold back root.");
+            return;
+        }
+        Store(withOs: false).TryWrite(Name, Value);
+        var folder = Path.GetDirectoryName(FilePath)!;
+        var mode = File.GetUnixFileMode(folder);
+        File.SetUnixFileMode(folder, UnixFileMode.UserRead);
+        try
+        {
+            var store = Store(withOs: false);
+            Assert.False(File.Exists(FilePath));   // what hides the file
+            Assert.Equal(SecretReadStatus.Unavailable, store.Read(Name).Status);
+            Assert.Equal(SecretOutcome.Failed, store.TryDelete(Name));
+            Assert.Contains("could not be verified", store.Description);
+        }
+        finally { File.SetUnixFileMode(folder, mode); }
+        Assert.Equal(Value, Store(withOs: false).Read(Name).Value);
     }
 
     [Fact]

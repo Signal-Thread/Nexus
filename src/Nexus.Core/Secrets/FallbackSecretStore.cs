@@ -10,13 +10,14 @@ namespace Nexus.Core.Secrets;
 /// The operating system's credential store, with an owner-only file for computers where there is none. The file is
 /// not encrypted (a key kept beside it would only look like protection), and says so in <see cref="Description"/>.
 /// It is written atomically and never gets a backup or a set-aside damaged copy, which would keep a deleted secret.
-/// A damaged or unreadable file is left untouched; the user must repair it or explicitly reset it outside this store.
+/// A damaged or unreadable file is left untouched; only <see cref="ResetDamagedFile"/> removes a damaged one.
 /// </summary>
 /// <remarks>
 /// A keyring can come and go between sessions, so the file also lists the names (never the values) given to the
 /// credential store: a listed secret is "unavailable" while that store is away, an unlisted one is "absent". A value in
 /// the file is always newer than one in the credential store, because writing there removes it from the file. Only a
-/// store that is not there leads to the file; a locked or failing one does not quietly downgrade to it.
+/// store that is not there leads to the file; a locked or failing one does not quietly downgrade to it. Nor does one that
+/// is gone after it worked here, which the list of names shows: that needs the caller's <c>allowUnencrypted</c>.
 /// </remarks>
 internal sealed class FallbackSecretStore : ISecretStore
 {
@@ -52,7 +53,7 @@ internal sealed class FallbackSecretStore : ISecretStore
     }
 
     private enum FileState { Usable, Damaged, Unreadable }
-    private enum Protection { Encrypted, Unencrypted, Unknown }
+    private enum Protection { Encrypted, Unencrypted, StoreAway, Unknown }
 
     /// <inheritdoc/>
     public bool IsEncrypted => ProtectionState() == Protection.Encrypted;
@@ -61,6 +62,7 @@ internal sealed class FallbackSecretStore : ISecretStore
     public string Description => ProtectionState() switch
     {
         Protection.Encrypted => _os!.Description,
+        Protection.StoreAway => $"{_os!.Description} (not available right now)",
         Protection.Unknown => $"secret storage could not be verified; check the file ({_path}) before retrying",
         _ => OperatingSystem.IsWindows()
             ? $"an unencrypted file with a user-only Windows ACL ({_path})"
@@ -71,7 +73,9 @@ internal sealed class FallbackSecretStore : ISecretStore
         {
             var doc = Load(out var state);
             if (state != FileState.Usable || !TryRemoveInterruptedWrite()) return Protection.Unknown;
-            return !_osMissing && doc.Secrets.Count == 0 ? Protection.Encrypted : Protection.Unencrypted;
+            if (doc.Secrets.Count > 0) return Protection.Unencrypted;
+            if (!_osMissing) return Protection.Encrypted;
+            return _os is not null && doc.InCredentialStore.Count > 0 ? Protection.StoreAway : Protection.Unencrypted;
         }, Protection.Unknown);
 
     /// <inheritdoc/>
@@ -97,7 +101,7 @@ internal sealed class FallbackSecretStore : ISecretStore
     }
 
     /// <inheritdoc/>
-    public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false)
+    public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false, bool allowUnencrypted = false)
     {
         SecretStores.CheckName(name);
         if (!SecretStores.CanStoreValue(value)) return SecretOutcome.Failed;
@@ -107,10 +111,11 @@ internal sealed class FallbackSecretStore : ISecretStore
             // Refuse to replace an ambiguous document or claim success while an interrupted plaintext write remains.
             if (state != FileState.Usable || !TryRemoveInterruptedWrite()) return SecretOutcome.Failed;
 
+            var newlyNoted = false;
             if (_os is not null)
             {
                 // Noted before the write: a crash in between then reads as "ask the store", never as "there is none".
-                var newlyNoted = doc.InCredentialStore.Add(name);
+                newlyNoted = doc.InCredentialStore.Add(name);
                 if (newlyNoted && !TrySave(doc)) return SecretOutcome.Failed;
 
                 var outcome = deadline.Remaining == TimeSpan.Zero ? SecretOutcome.Failed
@@ -128,6 +133,13 @@ internal sealed class FallbackSecretStore : ISecretStore
                     if (newlyNoted && outcome != SecretOutcome.Failed) TrySave(doc);
                     return outcome;
                 }
+            }
+
+            // A name already in the file is there because the user agreed, or because there never was a store.
+            if (!allowUnencrypted && doc.InCredentialStore.Count > 0 && !doc.Secrets.ContainsKey(name))
+            {
+                if (newlyNoted) TrySave(doc);
+                return SecretOutcome.WouldBeUnencrypted;
             }
 
             doc.Secrets[name] = value;
@@ -159,6 +171,15 @@ internal sealed class FallbackSecretStore : ISecretStore
             return !changed || TrySave(doc) ? SecretOutcome.Ok : SecretOutcome.Failed;
         }, SecretOutcome.Failed, mayPrompt);
     }
+
+    /// <inheritdoc/>
+    public SecretOutcome ResetDamagedFile() => WithExclusive(_ =>
+        {
+            Load(out var state);
+            if (state == FileState.Usable) return SecretOutcome.Ok;
+            // Unreadable is not damaged: what is in it may be fine once the file is free or its permissions are.
+            return state == FileState.Damaged && TrySave(new()) ? SecretOutcome.Ok : SecretOutcome.Failed;
+        }, SecretOutcome.Failed);
 
     // A read may clean an abandoned temporary file, so it must not race a write in another
     // instance of the app. Hash the normalized path rather than exposing it in the mutex name.
