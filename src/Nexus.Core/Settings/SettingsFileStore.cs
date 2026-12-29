@@ -48,7 +48,8 @@ public abstract partial class SettingsFileStore
     protected TSettings LoadCore<TSettings>(string? legacyPath) where TSettings : NexusSettings, new()
     {
         _loadedFromBackup = false;
-        _backupRecoveryPending = false;
+        // Reading the file again decides nothing yet: saves stay refused until MigrateSecrets is done with it.
+        lock (_writeGate) _recovery = _recovery is null ? null : _recovery with { Reloaded = true };
         if (legacyPath is not null) TryMigrateLegacyFile(_path, legacyPath);
 
         IsNewInstall = !File.Exists(_path) && !File.Exists(BackupPath);
@@ -99,8 +100,20 @@ public abstract partial class SettingsFileStore
     // A backup is useful for preferences but cannot establish that a credential is still current. Also true when an
     // earlier session loaded a backup and saved it before the secrets were settled.
     private bool _loadedFromBackup;
-    private bool _backupRecoveryPending;
-    private IReadOnlyCollection<string> _backupRecoveryNames = [];
+
+    /// <summary>Secrets the user has to decide about. While it is set nothing is saved, which would destroy the copy on disk.</summary>
+    private Recovery? _recovery;
+
+    /// <param name="Names">The secrets.</param>
+    /// <param name="Conflicts">Those that differ from the stored ones.</param>
+    /// <param name="Reloaded">The settings were read from disk again since, so the migration can be tried again.</param>
+    private sealed record Recovery(IReadOnlyCollection<string> Names, IReadOnlyCollection<string> Conflicts, bool Reloaded);
+
+    /// <summary>One migration at a time. Taken before <see cref="_writeGate"/>, never while holding it.</summary>
+    private readonly object _migrationGate = new();
+
+    /// <summary>Counts the saves, so that a migration can tell whether its settings are still the latest. Under <see cref="_writeGate"/>.</summary>
+    private int _saves;
 
     /// <summary>A transient lock usually clears within a fraction of a second, so try a few times before giving up.</summary>
     private static string ReadAllTextWithRetry(string path)
@@ -260,8 +273,8 @@ public abstract partial class SettingsFileStore
                 return new(false, $"Your settings were not saved: {_path} could not be read when the app started, and saving now would overwrite it. Close any program using that file, then restart.");
             }
 
-            if (_backupRecoveryPending)
-                return new(false, "Settings recovery needs a decision about credentials in the backup. Restart and resolve credential recovery before saving.");
+            if (_recovery is not null)
+                return new(false, "Settings recovery needs a decision about old credentials. Restart and resolve credential recovery before saving.");
 
             string? tmp = null;
             try
@@ -303,6 +316,7 @@ public abstract partial class SettingsFileStore
                     File.Move(tmp, _path, overwrite: true);
                 }
                 tmp = null;
+                _saves++;
                 UserPrompts.Clear(SaveArea);
                 return new(true, null);
             }
@@ -376,8 +390,10 @@ public class SettingsFileStore<TSettings> : SettingsFileStore where TSettings : 
     /// <param name="backupRecovery">Use the default unless the user explicitly chose to restore or discard backup
     /// credentials. Reload settings from disk before retrying an unresolved recovery; never use recovered legacy values
     /// listed in <see cref="SecretMigrationResult.RecoveryRequired"/>.</param>
+    /// <param name="conflicts">The user's answer to <see cref="SecretMigrationResult.Conflicts"/>, given in the same way.</param>
     public SecretMigrationResult MigrateSecrets(TSettings settings, Secrets.ISecretStore secrets,
         IReadOnlyCollection<LegacySecret<TSettings>> legacy, bool mayPrompt = false,
-        BackupSecretRecovery backupRecovery = BackupSecretRecovery.RequireDecision)
-        => MigrateSecretsCore(settings, secrets, legacy, mayPrompt, backupRecovery);
+        BackupSecretRecovery backupRecovery = BackupSecretRecovery.RequireDecision,
+        SecretConflictChoice conflicts = SecretConflictChoice.RequireDecision)
+        => MigrateSecretsCore(settings, secrets, legacy, mayPrompt, backupRecovery, conflicts);
 }
