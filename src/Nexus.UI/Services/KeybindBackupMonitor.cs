@@ -66,12 +66,20 @@ public sealed class KeybindBackupMonitor : IDisposable
     /// Back up now, whether or not the periodic backup is on. Returns null (and does nothing) when there is no
     /// folder to back up to: no OneDrive and none set in Settings.
     /// </summary>
-    public async Task<IReadOnlyList<KeybindBackupResult>?> RunAsync()
+    public Task<IReadOnlyList<KeybindBackupResult>?> RunAsync() => RunAsync(() => _settings.KeybindBackup.Folder);
+
+    /// <summary>
+    /// Like <see cref="RunAsync()"/>, but this once to <paramref name="folder"/> (blank: the default folder). The settings
+    /// are not changed, so a folder that is typed but not saved can be tried.
+    /// </summary>
+    public Task<IReadOnlyList<KeybindBackupResult>?> RunToAsync(string? folder) => RunAsync(() => folder);
+
+    private async Task<IReadOnlyList<KeybindBackupResult>?> RunAsync(Func<string?> configured)
     {
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            return await Task.Run(RunCore).ConfigureAwait(false);
+            return await Task.Run(() => RunCore(configured())).ConfigureAwait(false);
         }
         finally
         {
@@ -79,10 +87,10 @@ public sealed class KeybindBackupMonitor : IDisposable
         }
     }
 
-    private IReadOnlyList<KeybindBackupResult>? RunCore()
+    private IReadOnlyList<KeybindBackupResult>? RunCore(string? configured)
     {
-        var cfg = _settings.KeybindBackup;
-        var folder = OneDrivePaths.BackupFolder(cfg.Folder, _identity);
+        var keep = _settings.KeybindBackup.KeepSnapshots;
+        var folder = OneDrivePaths.BackupFolder(configured, _identity);
         LastFolder = folder;
         if (folder is null)
         {
@@ -92,7 +100,7 @@ public sealed class KeybindBackupMonitor : IDisposable
             return null;
         }
 
-        var results = _sources.Select(src => _service.Backup(folder, src.Game, src.Files(), cfg.KeepSnapshots)).ToArray();
+        var results = _sources.Select(src => _service.Backup(folder, src.Game, src.Files(), keep)).ToArray();
         LastResults = results;
         LastRun = DateTime.Now;
         Ran?.Invoke();

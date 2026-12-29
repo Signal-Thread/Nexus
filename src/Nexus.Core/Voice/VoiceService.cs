@@ -61,8 +61,12 @@ public sealed class VoiceService
         _player = player;
         _postSystem = postSystem;
         _clock = clock ?? TimeProvider.System;
+        Cleanup = Task.Run(() => Phonon?.WorkFiles.Purge()); // what a crash left must go even if nothing is ever said
         Task.Run(SpeakQueuedAsync);
     }
+
+    /// <summary>Done when every clean-up of callout files asked for so far is. Never fails: each reports its own trouble.</summary>
+    internal Task Cleanup { get; private set; }
 
     /// <summary>The Phonon download, or null when this app was built without it.</summary>
     public PhononPack? Phonon => (_engines.GetValueOrDefault(VoiceEngine.Phonon) as PhononSpeechEngine)?.Pack;
@@ -97,12 +101,18 @@ public sealed class VoiceService
 
         // Cancelled when this returns, but what that sets off (stopping programs, deleting files) stays off this thread.
         var stopping = ended.CancelAsync();
-        Task.Run(() => FinishStoppingAsync(stopping)); // reports its own failures
+        lock (_configuring)
+        {
+            var earlier = Cleanup;
+            Cleanup = Task.Run(() => FinishStoppingAsync(earlier, stopping));
+        }
         if (_system.IsAvailable) _postSystem(_system.Stop);
     }
 
-    private async Task FinishStoppingAsync(Task stopping)
+    private async Task FinishStoppingAsync(Task earlierCleanup, Task stopping)
     {
+        // One at a time: a clean-up that finds another busy leaves the files to it, and that one has listed its files already.
+        await earlierCleanup.ConfigureAwait(false);
         try { await stopping.ConfigureAwait(false); }
         catch (Exception ex) { Failures.Report("Voice: stop callouts", ex); }
         Phonon?.WorkFiles.Purge();
@@ -138,7 +148,7 @@ public sealed class VoiceService
 
     private async Task SpeakQueuedAsync()
     {
-        Phonon?.WorkFiles.Purge(); // what a crash left must go even if nothing is ever said
+        await Cleanup.ConfigureAwait(false);
         await foreach (var callout in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             if (callout.Period.IsCancellationRequested) continue;

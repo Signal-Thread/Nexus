@@ -20,28 +20,43 @@ public sealed class PhononWorkFilesTests : IDisposable
     public void Dispose() => Directory.Delete(_folder, recursive: true);
 
     [Fact]
-    public void Starting_the_app_deletes_what_a_crash_left_even_with_callouts_off()
+    public async Task Starting_the_app_deletes_what_a_crash_left_even_with_callouts_off()
     {
         var left = Abandon();
+        var service = Service();
 
-        Service().Configure(new VoiceSettings { Enabled = false });
+        service.Configure(new VoiceSettings { Enabled = false });
 
-        AssertGone(left);
+        await AssertCleanedAsync(service, left);
     }
 
     [Fact]
-    public void Turning_callouts_off_deletes_what_was_left()
+    public async Task Turning_callouts_off_deletes_what_was_left()
     {
-        // Once this is gone the start-up cleanup has listed its files, so it isn't what deletes the next ones.
-        var before = Abandon();
         var service = Service();
         service.Configure(new VoiceSettings { Enabled = true });
-        AssertGone(before);
+        await service.Cleanup.WaitAsync(Patience, TestContext.Current.CancellationToken); // the one at start-up
         var left = Abandon();
 
         service.Configure(new VoiceSettings { Enabled = false });
 
-        AssertGone(left);
+        await AssertCleanedAsync(service, left);
+    }
+
+    [Fact]
+    public async Task Turning_callouts_off_during_the_start_up_clean_up_still_deletes_everything()
+    {
+        for (var i = 0; i < 50; i++)
+        {
+            Abandon();
+            var service = Service();
+            service.Configure(new VoiceSettings { Enabled = true });
+            var left = Abandon();
+
+            service.Configure(new VoiceSettings { Enabled = false });
+
+            await AssertCleanedAsync(service, left);
+        }
     }
 
     [Fact]
@@ -102,8 +117,12 @@ public sealed class PhononWorkFilesTests : IDisposable
 
     private string[] WorkFiles(string pattern) => Directory.GetFiles(_pack.WorkDirectory, pattern);
 
-    private static void AssertGone(string[] files)
-        => Assert.True(SpinWait.SpinUntil(() => !files.Any(File.Exists), Patience), "The files are still there.");
+    // Waits for the clean-up itself, not for the files to go: it still holds its lock file then, which Windows won't delete.
+    private static async Task AssertCleanedAsync(VoiceService service, string[] files)
+    {
+        await service.Cleanup.WaitAsync(Patience, TestContext.Current.CancellationToken);
+        Assert.All(files, f => Assert.False(File.Exists(f)));
+    }
 
     private void InstallProgram(string script)
     {
