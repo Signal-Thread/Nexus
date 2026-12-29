@@ -213,7 +213,13 @@ public abstract class SettingsFileStore
     /// Like <see cref="Save"/>, but reports whether the write succeeded, so a caller that saves on a
     /// delay can try again rather than silently lose the change. Never throws.
     /// </summary>
-    public bool TrySave(NexusSettings settings)
+    public bool TrySave(NexusSettings settings) => SaveWithResult(settings).Saved;
+
+    /// <summary>
+    /// Like <see cref="TrySave"/>, and says why the write failed in words for the user, so that a settings window can stay
+    /// open and show it. One call is one write. Never throws.
+    /// </summary>
+    public SettingsSaveResult SaveWithResult(NexusSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         lock (_writeGate)
@@ -225,7 +231,7 @@ public abstract class SettingsFileStore
                 // save's backup, destroy) the original — and with it any keys and tokens the app
                 // keeps there — so nothing is saved until the app is restarted with a readable file.
                 System.Diagnostics.Trace.TraceWarning($"Settings: not saving; {_path} could not be read at startup and would be overwritten.");
-                return false;
+                return new(false, $"Your settings were not saved: {_path} could not be read when the app started, and saving now would overwrite it. Close any program using that file, then restart.");
             }
 
             string? tmp = null;
@@ -268,17 +274,21 @@ public abstract class SettingsFileStore
                 }
                 tmp = null;
                 UserPrompts.Clear(SaveArea);
-                return true;
+                return new(true, null);
             }
             catch (Exception ex)
             {
                 // A failed save must not crash the app. The disk is the user's to fix; anything else is ours.
+                var error = $"Your settings could not be saved: {ex.Message} Check that the disk has room and that {_path} is not read-only.";
                 if (ex is IOException or UnauthorizedAccessException)
-                    Failures.Prompt(SaveArea, $"Your settings could not be saved: {ex.Message} Check that the disk has room and that {_path} is not read-only.", ex);
+                    Failures.Prompt(SaveArea, error, ex);
                 else
+                {
+                    error = "Your settings could not be saved because of an error in the app. The log has the details.";
                     Failures.Report(SaveArea, ex);
+                }
                 if (tmp is not null) { try { File.Delete(tmp); } catch { /* the next save replaces it */ } }
-                return false;
+                return new(false, error);
             }
         }
     }
@@ -311,6 +321,11 @@ public abstract class SettingsFileStore
         catch (Exception ex) { Failures.Report("Settings: restrict access", ex); }
     }
 }
+
+/// <summary>What came of <see cref="SettingsFileStore.SaveWithResult"/>.</summary>
+/// <param name="Saved">The file now holds the settings. False: the previous file is untouched.</param>
+/// <param name="Error">Why it was not saved and what to do about it, for the user; null when it was.</param>
+public readonly record struct SettingsSaveResult(bool Saved, string? Error);
 
 /// <summary>
 /// A <see cref="SettingsFileStore"/> for one app's settings type: adds the typed <see cref="Load"/>
