@@ -1,11 +1,11 @@
 using System.Diagnostics;
-using Nexus.Core.Telemetry;
 
 namespace Nexus.Core.Voice;
 
 /// <summary>
 /// Speaks with the Phonon model on this PC, through the <c>ptts</c> command line that <see cref="PhononPack"/>
 /// downloads. A process per callout keeps a crash in the native code out of the app, and the memory free in between.
+/// A callout's text and audio are files for as long as that takes: see <see cref="PhononWorkFiles"/>.
 /// </summary>
 public sealed class PhononSpeechEngine(PhononPack pack) : ISpeechEngine
 {
@@ -26,38 +26,12 @@ public sealed class PhononSpeechEngine(PhononPack pack) : ISpeechEngine
     {
         if (!IsReady) throw new FileNotFoundException("The Phonon voices are not installed.");
 
-        var id = Guid.NewGuid().ToString("N");
-        var textFile = Path.Combine(Pack.WorkDirectory, id + ".txt");
-        var wavFile = Path.Combine(Pack.WorkDirectory, id + ".wav");
-        Directory.CreateDirectory(Pack.WorkDirectory);
-        DeleteLeftovers();
-        try
-        {
-            // Through a file: text that starts with '-' would be read as an option.
-            await File.WriteAllTextAsync(textFile, text, ct).ConfigureAwait(false);
-            await RunAsync(textFile, wavFile, Pack.VoiceFile(voice), ct).ConfigureAwait(false);
-            // Its voices differ a lot in loudness, and most are far quieter than the Windows ones.
-            return SpeechClip.FromWav(await File.ReadAllBytesAsync(wavFile, ct).ConfigureAwait(false)).Leveled();
-        }
-        finally
-        {
-            TryDelete(textFile);
-            TryDelete(wavFile);
-        }
-    }
-
-    // What an app that closed mid-callout, or a locked file, left behind. Anything this old is no longer in use.
-    private void DeleteLeftovers()
-    {
-        foreach (var file in Directory.EnumerateFiles(Pack.WorkDirectory))
-            if (File.GetLastWriteTimeUtc(file) < DateTime.UtcNow - TimeSpan.FromMinutes(2)) TryDelete(file);
-    }
-
-    // The speech is what matters: a scanner holding its file open must not cost the callout.
-    private static void TryDelete(string file)
-    {
-        try { File.Delete(file); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Failures.Report("Voice: delete work file", ex); }
+        using var files = await Pack.WorkFiles.BeginAsync(ct).ConfigureAwait(false);
+        // Through a file: text that starts with '-' would be read as an option.
+        await File.WriteAllTextAsync(files.TextFile, text, ct).ConfigureAwait(false);
+        await RunAsync(files.TextFile, files.WavFile, Pack.VoiceFile(voice), ct).ConfigureAwait(false);
+        // Its voices differ a lot in loudness, and most are far quieter than the Windows ones.
+        return SpeechClip.FromWav(await File.ReadAllBytesAsync(files.WavFile, ct).ConfigureAwait(false)).Leveled();
     }
 
     private async Task RunAsync(string textFile, string wavFile, string? voiceFile, CancellationToken ct)

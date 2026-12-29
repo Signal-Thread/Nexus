@@ -95,7 +95,7 @@ public sealed class VoiceService
         }
         if (ended is null) return;
 
-        // Cancelled when this returns, but what that sets off (stopping programs) stays off this thread.
+        // Cancelled when this returns, but what that sets off (stopping programs, deleting files) stays off this thread.
         var stopping = ended.CancelAsync();
         Task.Run(() => FinishStoppingAsync(stopping)); // reports its own failures
         if (_system.IsAvailable) _postSystem(_system.Stop);
@@ -105,6 +105,7 @@ public sealed class VoiceService
     {
         try { await stopping.ConfigureAwait(false); }
         catch (Exception ex) { Failures.Report("Voice: stop callouts", ex); }
+        Phonon?.WorkFiles.Purge();
     }
 
     /// <summary>
@@ -137,6 +138,7 @@ public sealed class VoiceService
 
     private async Task SpeakQueuedAsync()
     {
+        Phonon?.WorkFiles.Purge(); // what a crash left must go even if nothing is ever said
         await foreach (var callout in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             if (callout.Period.IsCancellationRequested) continue;
