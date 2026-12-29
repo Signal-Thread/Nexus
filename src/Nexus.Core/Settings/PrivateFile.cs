@@ -79,6 +79,15 @@ internal static class PrivateFile
                 .All(rule => rule.AccessControlType != AccessControlType.Allow || user.Equals(rule.IdentityReference));
     }
 
+    /// <summary>Verify that an existing Unix file has no group or other permissions before reading it.</summary>
+    public static bool HasUnixPrivateMode(string path)
+    {
+        if (OperatingSystem.IsWindows()) return false;
+        const UnixFileMode otherAccess = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        return (File.GetUnixFileMode(path) & otherAccess) == 0;
+    }
+
     /// <summary>Creates a folder owner-only; one that exists keeps its mode, since it may be shared.</summary>
     public static void CreateDirectory(string dir)
     {

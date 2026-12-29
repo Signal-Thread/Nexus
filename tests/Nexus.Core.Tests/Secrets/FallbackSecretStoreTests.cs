@@ -53,13 +53,30 @@ public sealed class FallbackSecretStoreTests : IDisposable
             Assert.Skip("Unix file modes.");
             return;
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        File.WriteAllText(FilePath, "{}");
-        File.SetUnixFileMode(FilePath, (UnixFileMode)0b110_100_100);
-
-        Store(withOs: false).TryWrite(Name, Value);
-
+        var store = Store(withOs: false);
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, Value));
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(FilePath));
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, "replacement"));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(FilePath));
+    }
+
+    [Fact]
+    public void Unix_existing_fallback_with_group_or_other_read_access_is_unavailable()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes.");
+            return;
+        }
+        Assert.Equal(SecretOutcome.Ok, Store(withOs: false).TryWrite(Name, Value));
+        File.SetUnixFileMode(FilePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead);
+        var before = File.ReadAllBytes(FilePath);
+        var store = Store();
+        Assert.False(store.IsEncrypted);
+        Assert.Equal(SecretReadStatus.Unavailable, store.Read(Name).Status);
+        Assert.Equal(SecretOutcome.Failed, store.TryWrite(Name, "replacement"));
+        Assert.Equal(SecretOutcome.Failed, store.TryDelete(Name));
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
     }
 
     [Fact]

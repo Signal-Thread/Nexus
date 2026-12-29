@@ -193,8 +193,10 @@ internal sealed class FallbackSecretStore : ISecretStore
         state = FileState.Usable;
         try
         {
-            if (OperatingSystem.IsWindows() && !PrivateFile.HasWindowsPrivateAcl(_path))
-                throw new UnauthorizedAccessException("The fallback file does not have an owner-only ACL.");
+            var isPrivate = OperatingSystem.IsWindows()
+                ? PrivateFile.HasWindowsPrivateAcl(_path)
+                : PrivateFile.HasUnixPrivateMode(_path);
+            if (!isPrivate) throw new UnauthorizedAccessException("The fallback file does not have owner-only permissions.");
             if (JsonSerializer.Deserialize<Document>(File.ReadAllText(_path)) is { Secrets: not null, InCredentialStore: not null } doc
                 && doc.Secrets.Values.All(value => !string.IsNullOrEmpty(value)) && doc.InCredentialStore.All(name => !string.IsNullOrEmpty(name)))
                 return doc;

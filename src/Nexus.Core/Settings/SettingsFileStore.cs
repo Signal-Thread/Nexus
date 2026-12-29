@@ -253,6 +253,7 @@ public abstract partial class SettingsFileStore
             {
                 var dir = System.IO.Path.GetDirectoryName(_path);
                 if (!string.IsNullOrEmpty(dir)) PrivateFile.CreateDirectory(dir);
+                QuarantineMalformedBackup();
 
                 // Write the whole document to a sibling temp file, then swap it in, so a crash or power
                 // loss mid-write leaves the previous settings intact instead of a truncated file (which

@@ -97,7 +97,8 @@ public abstract partial class SettingsFileStore
 
             var clean = Scrub(() =>
             {
-                if (File.Exists(BackupPath) && HoldsSecret(File.ReadAllBytes(BackupPath), secretPaths) != false)
+                var quarantined = QuarantineMalformedBackup();
+                if (quarantined || File.Exists(BackupPath) && HoldsSecret(File.ReadAllBytes(BackupPath), secretPaths) != false)
                     PrivateFile.Replace(BackupPath, stream => stream.Write(current));
             });
             foreach (var leftover in new[] { _path + PrivateFile.TempSuffix, BackupPath + PrivateFile.TempSuffix, _path + ".migrating" })
@@ -131,6 +132,22 @@ public abstract partial class SettingsFileStore
             clean &= quarantineScanClean;
             return clean ? StaleCopyCleanup.Clean : StaleCopyCleanup.Incomplete;
         }
+    }
+
+    // A corrupt backup may hold the last recoverable copy of a credential not in the primary.
+    // Move it into the same durable quarantine before ANY save can overwrite it. The later
+    // verified cleanup can delete it; a failed move aborts the save rather than losing data.
+    private bool QuarantineMalformedBackup()
+    {
+        byte[] bytes;
+        try { bytes = File.ReadAllBytes(BackupPath); }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        if (HoldsSecret(bytes, []) is not null) return false;
+        var quarantine = $"{_path}.corrupt-backup-{Guid.NewGuid():N}";
+        File.Move(BackupPath, quarantine);
+        RestrictToOwner(quarantine);
+        return true;
     }
 
     /// <summary>One step of the clean-up, so that a file in use does not keep the others from being cleaned.</summary>

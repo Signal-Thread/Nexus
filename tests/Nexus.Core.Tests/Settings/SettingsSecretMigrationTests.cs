@@ -303,16 +303,41 @@ public sealed class SettingsSecretMigrationTests : IDisposable
     }
 
     [Fact]
-    public void A_backup_that_cannot_be_parsed_is_replaced()
+    public void A_malformed_backup_is_quarantined_and_not_destroyed_until_its_credential_is_secured()
     {
         File.WriteAllText(SettingsPath, """{"InstallId":"abc","Theme":"dark"}""");
-        File.WriteAllText(BackupPath, $$"""{"Passphrase":"{{Phrase}}",""");
+        var malformed = $$"""{"Passphrase":"{{Phrase}}",""";
+        File.WriteAllText(BackupPath, malformed);
 
-        Assert.Equal(StaleCopyCleanup.Clean, Start().Result.StaleCopies);
-
+        Assert.Equal(StaleCopyCleanup.Incomplete, Start().Result.StaleCopies);
+        var preserved = Assert.Single(Directory.GetFiles(_root, "settings.json.corrupt-backup-*"));
+        Assert.Equal(malformed, File.ReadAllText(preserved));
         Assert.Equal(File.ReadAllText(SettingsPath), File.ReadAllText(BackupPath));
         if (!OperatingSystem.IsWindows())
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(BackupPath));
+
+        _secrets.Values["passphrase"] = Phrase;
+        Assert.True(Start().Result.IsComplete);
+        Assert.False(File.Exists(preserved));
+    }
+
+    [Fact]
+    public void When_primary_and_backup_are_corrupt_the_default_save_preserves_both_recovery_copies()
+    {
+        File.WriteAllText(SettingsPath, $$"""{"Online":{"Token":"{{Token}}"},""");
+        var malformed = $$"""{"Passphrase":"{{Phrase}}",""";
+        File.WriteAllText(BackupPath, malformed);
+
+        Assert.Equal(StaleCopyCleanup.Incomplete, Start().Result.StaleCopies);
+        var preserved = Assert.Single(Directory.GetFiles(_root, "settings.json.corrupt-backup-*"));
+        Assert.Equal(malformed, File.ReadAllText(preserved));
+        Assert.Equal(2, FilesWithSecrets.Length);
+        Assert.Equal(StaleCopyCleanup.Incomplete, Start().Result.StaleCopies);
+
+        _secrets.Values["token"] = Token;
+        _secrets.Values["passphrase"] = Phrase;
+        Assert.True(Start().Result.IsComplete);
+        Assert.Empty(FilesWithSecrets);
     }
 
     [Fact]
