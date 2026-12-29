@@ -150,9 +150,11 @@ public partial class VoiceOptions : UserControl
 
     private void OnAzureChanged(object? sender, TextChangedEventArgs e)
     {
-        if (_loading) return;
-        Choice.AzureKey = Entered(AzureKeyBox);
-        Choice.AzureRegion = Entered(AzureRegionBox);
+        // Raised a moment after Load has filled the boxes, too: then nothing has changed.
+        var (key, region) = (Entered(AzureKeyBox), Entered(AzureRegionBox));
+        if ((key, region) == (Choice.AzureKey, Choice.AzureRegion)) return;
+        Choice.AzureKey = key;
+        Choice.AzureRegion = region;
         ShowStatus(null);
         ShowEngine();
     }
