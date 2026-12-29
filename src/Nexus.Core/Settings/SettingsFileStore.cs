@@ -9,7 +9,7 @@ namespace Nexus.Core.Settings;
 /// <see cref="SettingsFileStore{TSettings}"/>; this non-generic half lets shared services (the radio
 /// player's delayed save) persist the settings without knowing the app's settings type.
 /// </summary>
-public abstract class SettingsFileStore
+public abstract partial class SettingsFileStore
 {
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
@@ -46,6 +46,8 @@ public abstract class SettingsFileStore
     /// </summary>
     protected TSettings LoadCore<TSettings>(string? legacyPath) where TSettings : NexusSettings, new()
     {
+        _loadedFromBackup = false;
+        _backupRecoveryPending = false;
         if (legacyPath is not null) TryMigrateLegacyFile(_path, legacyPath);
 
         IsNewInstall = !File.Exists(_path) && !File.Exists(BackupPath);
@@ -57,7 +59,8 @@ public abstract class SettingsFileStore
         if (string.IsNullOrWhiteSpace(settings.InstallId))
         {
             settings.InstallId = Guid.NewGuid().ToString("N");
-            if (safeToPersist) Save(settings);
+            // Do not turn backup credentials into an apparently authoritative primary before migration.
+            if (safeToPersist && !_loadedFromBackup) Save(settings);
         }
         return settings;
     }
@@ -91,6 +94,11 @@ public abstract class SettingsFileStore
     /// replace the real file with those; saving is refused for the session instead.
     /// </summary>
     private volatile bool _primaryUnreadable;
+
+    // A backup is useful for preferences but cannot establish that a credential is still current.
+    private bool _loadedFromBackup;
+    private bool _backupRecoveryPending;
+    private IReadOnlyCollection<string> _backupRecoveryNames = [];
 
     /// <summary>A transient lock usually clears within a fraction of a second, so try a few times before giving up.</summary>
     private static string ReadAllTextWithRetry(string path)
@@ -147,7 +155,10 @@ public abstract class SettingsFileStore
             if (!File.Exists(BackupPath)) return null;
             var restored = JsonSerializer.Deserialize<TSettings>(File.ReadAllText(BackupPath));
             if (restored is not null)
+            {
+                _loadedFromBackup = true;
                 System.Diagnostics.Trace.TraceWarning($"Settings: restored from backup {BackupPath}");
+            }
             return restored;
         }
         catch (Exception ex) { Failures.Report(LoadArea, ex); return null; }
@@ -183,7 +194,7 @@ public abstract class SettingsFileStore
             if (File.Exists(path) || !File.Exists(legacyPath)) return;
 
             var dir = System.IO.Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) CreatePrivateDirectory(dir);
+            if (!string.IsNullOrEmpty(dir)) PrivateFile.CreateDirectory(dir);
 
             // Copy via a temp name + rename so a crash mid-copy can't leave a truncated
             // settings.json that would shadow the still-intact legacy file on the next run.
@@ -234,18 +245,21 @@ public abstract class SettingsFileStore
                 return new(false, $"Your settings were not saved: {_path} could not be read when the app started, and saving now would overwrite it. Close any program using that file, then restart.");
             }
 
+            if (_backupRecoveryPending)
+                return new(false, "Settings recovery needs a decision about credentials in the backup. Restart and resolve credential recovery before saving.");
+
             string? tmp = null;
             try
             {
                 var dir = System.IO.Path.GetDirectoryName(_path);
-                if (!string.IsNullOrEmpty(dir)) CreatePrivateDirectory(dir);
+                if (!string.IsNullOrEmpty(dir)) PrivateFile.CreateDirectory(dir);
+                QuarantineMalformedBackup();
 
                 // Write the whole document to a sibling temp file, then swap it in, so a crash or power
                 // loss mid-write leaves the previous settings intact instead of a truncated file (which
                 // would lose everything the app keeps there, keys and tokens included).
-                tmp = _path + ".tmp";
-                File.Delete(tmp);
-                using (var fs = new FileStream(tmp, PrivateWriteOptions()))
+                tmp = _path + PrivateFile.TempSuffix;
+                using (var fs = PrivateFile.CreateNew(tmp))
                 {
                     // The runtime type, so the app's own sections are written alongside the shared ones.
                     JsonSerializer.Serialize(fs, settings, settings.GetType(), Options);
@@ -297,27 +311,10 @@ public abstract class SettingsFileStore
     // Unix it must not be readable by other accounts, which the default umask would otherwise allow.
     // A no-op on Windows, where the per-user LocalAppData ACL already scopes the folder.
 
-    private const UnixFileMode OwnerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-    private const UnixFileMode OwnerDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-
-    private static void CreatePrivateDirectory(string dir)
-    {
-        if (Directory.Exists(dir)) return; // never re-chmod a folder we didn't create (it may be shared)
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
-        else Directory.CreateDirectory(dir, OwnerDirectory);
-    }
-
-    private static FileStreamOptions PrivateWriteOptions()
-    {
-        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
-        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = OwnerFile;
-        return options;
-    }
-
     private static void RestrictToOwner(string file)
     {
         if (OperatingSystem.IsWindows()) return;
-        try { if (File.Exists(file)) File.SetUnixFileMode(file, OwnerFile); }
+        try { if (File.Exists(file)) File.SetUnixFileMode(file, PrivateFile.OwnerFile); }
         catch (Exception ex) { Failures.Report("Settings: restrict access", ex); }
     }
 }
@@ -348,4 +345,23 @@ public class SettingsFileStore<TSettings> : SettingsFileStore where TSettings : 
 
     /// <summary>Reads the settings without side effects (see <see cref="SettingsFileStore.PeekCore{TSettings}"/>). Never throws.</summary>
     public TSettings Peek() => PeekCore<TSettings>();
+
+    /// <summary>
+    /// Moves secrets an older version kept in the settings file into <paramref name="secrets"/>, and cleans the old copies
+    /// beside the file (see <see cref="SettingsFileStore.ScrubStaleCopies"/>). Call it on every start after
+    /// <see cref="Load"/>, off the UI thread: with nothing to move it only finishes a clean-up that was interrupted. A
+    /// secret the store does not take stays in <paramref name="settings"/> and in the file, except untrusted recovery
+    /// data from a backup, which is cleared in memory and requires an explicit decision before saving.
+    /// </summary>
+    /// <param name="settings">The loaded settings; the moved secrets are emptied in it.</param>
+    /// <param name="secrets">Where they go.</param>
+    /// <param name="legacy">Every secret the settings file ever held.</param>
+    /// <param name="mayPrompt">See the remarks on <see cref="Secrets.ISecretStore"/>.</param>
+    /// <param name="backupRecovery">Use the default unless the user explicitly chose to restore or discard backup
+    /// credentials. Reload settings from disk before retrying an unresolved recovery; never use recovered legacy values
+    /// listed in <see cref="SecretMigrationResult.RecoveryRequired"/>.</param>
+    public SecretMigrationResult MigrateSecrets(TSettings settings, Secrets.ISecretStore secrets,
+        IReadOnlyCollection<LegacySecret<TSettings>> legacy, bool mayPrompt = false,
+        BackupSecretRecovery backupRecovery = BackupSecretRecovery.RequireDecision)
+        => MigrateSecretsCore(settings, secrets, legacy, mayPrompt, backupRecovery);
 }
