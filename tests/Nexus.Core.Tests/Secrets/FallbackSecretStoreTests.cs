@@ -171,7 +171,7 @@ public sealed class FallbackSecretStoreTests : IDisposable
 
         Assert.Equal(SecretOutcome.Ok, store.TryDelete(Name));
         Assert.Empty(_os.Values);
-        Assert.Empty(Files);
+        Assert.DoesNotContain(Name, File.ReadAllText(FilePath));   // only that there was a store
     }
 
     [Theory]
@@ -431,6 +431,26 @@ public sealed class FallbackSecretStoreTests : IDisposable
         Assert.Contains("the fake store", store.Description);
         Assert.Contains("not available", store.Description);
         Assert.DoesNotContain("unencrypted", store.Description);
+    }
+
+    [Fact]
+    public void Deleting_the_last_secret_does_not_forget_that_the_store_worked()
+    {
+        Store().TryWrite(Name, "made-up-old");
+        Assert.Equal(SecretOutcome.Ok, Store().TryDelete(Name));
+        Assert.DoesNotContain(Name, File.ReadAllText(FilePath));
+        _os.State = SecretOutcome.NotAvailable;
+        var store = Store();
+
+        Assert.Equal(SecretReadStatus.Absent, store.Read(Name).Status);
+        Assert.Contains("not available", store.Description);
+        Assert.Equal(SecretOutcome.WouldBeUnencrypted, store.TryWrite(Name, Value));
+        Assert.DoesNotContain(Value, File.ReadAllText(FilePath));
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, Value, allowUnencrypted: true));
+
+        _os.State = SecretOutcome.Ok;
+        Assert.Equal(SecretOutcome.Ok, Store().TryWrite(Name, "made-up-new"));
+        Assert.Equal("made-up-new", Store().Read(Name).Value);
     }
 
     [Fact]

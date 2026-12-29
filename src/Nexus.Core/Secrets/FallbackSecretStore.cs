@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Nexus.Core.Settings;
 using Nexus.Core.Telemetry;
 
@@ -17,7 +18,7 @@ namespace Nexus.Core.Secrets;
 /// credential store: a listed secret is "unavailable" while that store is away, an unlisted one is "absent". A value in
 /// the file is always newer than one in the credential store, because writing there removes it from the file. Only a
 /// store that is not there leads to the file; a locked or failing one does not quietly downgrade to it. Nor does one that
-/// is gone after it worked here, which the list of names shows: that needs the caller's <c>allowUnencrypted</c>.
+/// is gone after it worked here, which the file remembers, even without names once every secret is deleted: that needs the caller's <c>allowUnencrypted</c>.
 /// </remarks>
 internal sealed class FallbackSecretStore : ISecretStore
 {
@@ -50,6 +51,17 @@ internal sealed class FallbackSecretStore : ISecretStore
 
         /// <summary>Names of the secrets given to the credential store.</summary>
         public SortedSet<string> InCredentialStore { get; set; } = [];
+
+        /// <summary>The credential store held a secret that was deleted since, so no name shows any more that it worked.</summary>
+        public bool CredentialStoreWorked { get; set; }
+
+        /// <summary>The credential store worked here at some time.</summary>
+        [JsonIgnore]
+        public bool HadCredentialStore => CredentialStoreWorked || InCredentialStore.Count > 0;
+
+        /// <summary>Nothing worth keeping a file for.</summary>
+        [JsonIgnore]
+        public bool IsEmpty => Secrets.Count == 0 && !HadCredentialStore;
     }
 
     private enum FileState { Usable, Damaged, Unreadable }
@@ -75,7 +87,7 @@ internal sealed class FallbackSecretStore : ISecretStore
             if (state != FileState.Usable || !TryRemoveInterruptedWrite()) return Protection.Unknown;
             if (doc.Secrets.Count > 0) return Protection.Unencrypted;
             if (!_osMissing) return Protection.Encrypted;
-            return _os is not null && doc.InCredentialStore.Count > 0 ? Protection.StoreAway : Protection.Unencrypted;
+            return _os is not null && doc.HadCredentialStore ? Protection.StoreAway : Protection.Unencrypted;
         }, Protection.Unknown);
 
     /// <inheritdoc/>
@@ -136,7 +148,7 @@ internal sealed class FallbackSecretStore : ISecretStore
             }
 
             // A name already in the file is there because the user agreed, or because there never was a store.
-            if (!allowUnencrypted && doc.InCredentialStore.Count > 0 && !doc.Secrets.ContainsKey(name))
+            if (!allowUnencrypted && doc.HadCredentialStore && !doc.Secrets.ContainsKey(name))
             {
                 if (newlyNoted) TrySave(doc);
                 return SecretOutcome.WouldBeUnencrypted;
@@ -167,6 +179,7 @@ internal sealed class FallbackSecretStore : ISecretStore
             var onlyInFile = !noted && (outcome == SecretOutcome.NotAvailable || doc.Secrets.ContainsKey(name));
             if (outcome != SecretOutcome.Ok && !onlyInFile) return outcome;
 
+            if (noted) doc.CredentialStoreWorked = true;
             var changed = doc.Secrets.Remove(name) | doc.InCredentialStore.Remove(name);
             return !changed || TrySave(doc) ? SecretOutcome.Ok : SecretOutcome.Failed;
         }, SecretOutcome.Failed, mayPrompt);
@@ -258,7 +271,7 @@ internal sealed class FallbackSecretStore : ISecretStore
     {
         try
         {
-            if (doc.Secrets.Count == 0 && doc.InCredentialStore.Count == 0)
+            if (doc.IsEmpty)
             {
                 File.Delete(_path + PrivateFile.TempSuffix);
                 File.Delete(_path);
@@ -266,7 +279,7 @@ internal sealed class FallbackSecretStore : ISecretStore
             else PrivateFile.Replace(_path, stream => JsonSerializer.Serialize(stream, doc, Options));
             return true;
         }
-        catch (DirectoryNotFoundException) when (doc.Secrets.Count == 0 && doc.InCredentialStore.Count == 0)
+        catch (DirectoryNotFoundException) when (doc.IsEmpty)
         {
             return true;   // nothing to keep and nowhere it was kept
         }
