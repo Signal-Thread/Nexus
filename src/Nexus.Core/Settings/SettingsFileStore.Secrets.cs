@@ -136,7 +136,7 @@ public abstract partial class SettingsFileStore
 
     // A corrupt backup may hold the last recoverable copy of a credential not in the primary.
     // Move it into the same durable quarantine before ANY save can overwrite it. The later
-    // verified cleanup can delete it; a failed move aborts the save rather than losing data.
+    // verified cleanup can delete it.
     private bool QuarantineMalformedBackup()
     {
         byte[] bytes;
@@ -146,6 +146,20 @@ public abstract partial class SettingsFileStore
         if (HoldsSecret(bytes, []) is not null) return false;
         QuarantineBackup();
         return true;
+    }
+
+    /// <summary>
+    /// False when the backup is in use (a virus scanner, a program that syncs the folder), so what is in it is not known.
+    /// The save goes on, but must leave that backup as it is rather than replace it.
+    /// </summary>
+    private bool TrySetAsideMalformedBackup()
+    {
+        try { QuarantineMalformedBackup(); return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Failures.Report("Settings: back up", ex);
+            return false;
+        }
     }
 
     private void QuarantineBackup()

@@ -38,6 +38,27 @@ public sealed class SettingsSaveResultTests : IDisposable
         Assert.True(store.SaveWithResult(new NexusSettings()).Saved);
     }
 
+    [Theory]
+    [InlineData("""{"InstallId":"older"}""")]
+    [InlineData("""{"InstallId":"cut of""")]
+    public void A_backup_in_use_does_not_stop_the_save_and_is_not_replaced(string backup)
+    {
+        var path = Path.Combine(_root, "settings.json");
+        File.WriteAllText(path, """{"InstallId":"old"}""");
+        File.WriteAllText(path + ".bak", backup);
+        var store = new SettingsFileStore<NexusSettings>(path);
+        var settings = store.Load();
+        settings.InstallId = "new";
+
+        // As a virus scanner or a program that syncs the folder would hold it.
+        using (File.Open(path + ".bak", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Equal(new SettingsSaveResult(true, null), store.SaveWithResult(settings));
+
+        Assert.Equal("new", store.Peek().InstallId);
+        Assert.Equal(backup, File.ReadAllText(path + ".bak"));
+        Assert.False(File.Exists(path + ".tmp"));
+    }
+
     [Fact]
     public void Settings_that_could_not_be_read_are_not_overwritten_and_the_error_says_so()
     {
