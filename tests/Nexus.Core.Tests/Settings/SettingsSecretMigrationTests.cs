@@ -481,6 +481,30 @@ public sealed class SettingsSecretMigrationTests : IDisposable
         Assert.True(store.TrySave(settings));
     }
 
+    [Theory]
+    [InlineData(SecretConflictChoice.UseFile, true)]
+    [InlineData(SecretConflictChoice.UseFile, false)]
+    [InlineData(SecretConflictChoice.KeepStored, true)]
+    public void A_decision_that_could_not_be_carried_out_is_still_open(SecretConflictChoice choice, bool locked)
+    {
+        _secrets.Values["token"] = "stored-token";
+        var store = new SettingsFileStore<AppSettings>(SettingsPath);
+        store.MigrateSecrets(store.Load(), _secrets, Legacy);
+        if (locked) _secrets.State = SecretOutcome.Locked;
+        else _secrets.OnWrite = _ => SecretOutcome.Failed;
+
+        var settings = store.Load();
+        var result = store.MigrateSecrets(settings, _secrets, Legacy, conflicts: choice);
+
+        Assert.Equal(["token"], result.Conflicts);
+        Assert.False(store.TrySave(settings));
+        Assert.Equal(["settings.json"], FilesWithSecrets);
+
+        (_secrets.State, _secrets.OnWrite) = (SecretOutcome.Ok, null);
+        Assert.True(store.MigrateSecrets(store.Load(), _secrets, Legacy, conflicts: choice).IsComplete);
+        Assert.Equal(choice == SecretConflictChoice.UseFile ? Token : "stored-token", _secrets.Values["token"]);
+    }
+
     [Fact]
     public void Reading_the_file_again_does_not_let_a_save_destroy_the_backup_before_the_decision_is_carried_out()
     {
