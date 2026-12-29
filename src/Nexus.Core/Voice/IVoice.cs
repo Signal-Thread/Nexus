@@ -24,4 +24,7 @@ public interface IVoice
 
     /// <summary>Speak the given text. Returns immediately; playback is asynchronous. A no-op when unavailable.</summary>
     void Speak(string text);
+
+    /// <summary>Stop what is being said and drop what is waiting to be said.</summary>
+    void Stop();
 }

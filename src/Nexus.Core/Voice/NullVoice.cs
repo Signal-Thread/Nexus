@@ -12,4 +12,5 @@ public sealed class NullVoice : IVoice
     public void SetVoice(string? name) { }
     public void SetVolume(int percent) { }
     public void Speak(string text) { }
+    public void Stop() { }
 }
