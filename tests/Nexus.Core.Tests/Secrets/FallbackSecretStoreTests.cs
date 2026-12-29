@@ -272,20 +272,27 @@ public sealed class FallbackSecretStoreTests : IDisposable
     {
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
+        using var secondStarted = new ManualResetEventSlim(false);
+        var cancellation = TestContext.Current.CancellationToken;
         _os.OnWrite = name =>
         {
             if (name == Name)
             {
                 entered.Set();
-                if (!release.Wait(TimeSpan.FromSeconds(10))) return SecretOutcome.Failed;
+                if (!release.Wait(TimeSpan.FromSeconds(10), cancellation)) return SecretOutcome.Failed;
             }
             return SecretOutcome.Ok;
         };
-        var first = Task.Run(() => Store().TryWrite(Name, Value));
+        var first = Task.Run(() => Store().TryWrite(Name, Value), cancellation);
         try
         {
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
-            var second = Task.Run(() => Store().TryWrite("other", "second-value"));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5), cancellation));
+            var second = Task.Run(() =>
+            {
+                secondStarted.Set();
+                return Store().TryWrite("other", "second-value");
+            }, cancellation);
+            Assert.True(secondStarted.Wait(TimeSpan.FromSeconds(5), cancellation));
             release.Set();
             Assert.Equal(SecretOutcome.Ok, await first);
             Assert.Equal(SecretOutcome.Ok, await second);
