@@ -11,7 +11,8 @@ public static partial class SecretStores
 
     /// <summary>
     /// Windows Credential Manager on Windows, the Secret Service keyring on Linux, and an owner-only file where
-    /// neither ever worked (see <see cref="SecretOutcome.WouldBeUnencrypted"/> for when one did). Cheap: nothing is contacted before the first call on the store. Create one per app.
+    /// neither ever worked (see <see cref="SecretOutcome.WouldBeUnencrypted"/> for when one did). Cheap: nothing
+    /// is contacted before the first call on the store. Create one per app.
     /// </summary>
     /// <param name="app">The app; its name keeps the two apps' secrets apart.</param>
     /// <param name="directory">Folder for the fallback file; the app's data folder when null.</param>
