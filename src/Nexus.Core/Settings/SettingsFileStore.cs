@@ -268,7 +268,7 @@ public abstract partial class SettingsFileStore
             {
                 var dir = System.IO.Path.GetDirectoryName(_path);
                 if (!string.IsNullOrEmpty(dir)) PrivateFile.CreateDirectory(dir);
-                QuarantineMalformedBackup();
+                var backupIsFree = TrySetAsideMalformedBackup();
 
                 // Write the whole document to a sibling temp file, then swap it in, so a crash or power
                 // loss mid-write leaves the previous settings intact instead of a truncated file (which
@@ -282,7 +282,7 @@ public abstract partial class SettingsFileStore
                     fs.Flush(flushToDisk: true);
                 }
 
-                if (File.Exists(_path))
+                if (backupIsFree && File.Exists(_path))
                 {
                     try
                     {
@@ -300,7 +300,7 @@ public abstract partial class SettingsFileStore
                 }
                 else
                 {
-                    File.Move(tmp, _path);
+                    File.Move(tmp, _path, overwrite: true);
                 }
                 tmp = null;
                 UserPrompts.Clear(SaveArea);
