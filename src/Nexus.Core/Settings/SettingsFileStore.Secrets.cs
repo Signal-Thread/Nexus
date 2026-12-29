@@ -250,6 +250,7 @@ public abstract partial class SettingsFileStore
         {
             bool unreadable, fromBackup;
             int savesBefore;
+            IReadOnlyCollection<string> disputed;
             lock (_writeGate)
             {
                 // The previous call cleared untrusted values from this object. Reload from disk before
@@ -258,6 +259,7 @@ public abstract partial class SettingsFileStore
                     return new(new Dictionary<string, SecretOutcome>(), StaleCopyCleanup.NotMigrated)
                     { RecoveryRequired = _recovery.Names, Conflicts = _recovery.Conflicts };
                 (unreadable, fromBackup, savesBefore) = (_primaryUnreadable, _loadedFromBackup, _saves);
+                disputed = _recovery?.Conflicts ?? [];
             }
 
             var pending = new Dictionary<string, SecretOutcome>();
@@ -270,7 +272,7 @@ public abstract partial class SettingsFileStore
                 if (secret.Get(settings) is not { Length: > 0 } value) continue;
                 var (outcome, differs) = unreadable ? (SecretOutcome.Failed, false)
                     : fromBackup ? (RecoverFromBackup(secrets, secret.Name, value, mayPrompt, backupRecovery), false)
-                    : MoveFromFile(secrets, secret.Name, value, mayPrompt, conflicts);
+                    : MoveFromFile(secrets, secret.Name, value, mayPrompt, conflicts, disputed.Contains(secret.Name));
                 if (differs) differing.Add(secret.Name);
                 if (outcome != SecretOutcome.Ok && (unreadable || fromBackup || differs))
                 {
@@ -345,16 +347,19 @@ public abstract partial class SettingsFileStore
 
     /// <summary>
     /// The settings file itself holds a value. When the store has another, either may be the newer one (see
-    /// <see cref="SecretMigrationResult.Conflicts"/>), so neither is lost without a decision.
+    /// <see cref="SecretMigrationResult.Conflicts"/>), so neither is lost without a decision that was carried out.
     /// </summary>
-    private static (SecretOutcome Outcome, bool Differs) MoveFromFile(ISecretStore secrets, string name, string value, bool mayPrompt, SecretConflictChoice choice)
+    /// <param name="disputed">It is known to differ from an earlier call, even if the store does not answer now.</param>
+    private static (SecretOutcome Outcome, bool Differs) MoveFromFile(ISecretStore secrets, string name, string value, bool mayPrompt, SecretConflictChoice choice, bool disputed)
     {
         var read = secrets.Read(name, mayPrompt);
-        if (read.Status == SecretReadStatus.Unavailable) return (read.Outcome, false);
+        if (read.Status == SecretReadStatus.Unavailable) return (read.Outcome, disputed);
         if (read.Status == SecretReadStatus.Found && read.Value != value)
         {
             if (choice == SecretConflictChoice.RequireDecision) return (SecretOutcome.Failed, true);
             if (choice == SecretConflictChoice.KeepStored) return (SecretOutcome.Ok, false);
+            var replaced = WriteAndVerify(secrets, name, value, mayPrompt);
+            return (replaced, replaced != SecretOutcome.Ok);
         }
         return (WriteAndVerify(secrets, name, value, mayPrompt), false);
     }
