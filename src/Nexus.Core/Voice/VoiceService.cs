@@ -101,12 +101,18 @@ public sealed class VoiceService
 
         // Cancelled when this returns, but what that sets off (stopping programs, deleting files) stays off this thread.
         var stopping = ended.CancelAsync();
-        lock (_configuring) Cleanup = Task.WhenAll(Cleanup, Task.Run(() => FinishStoppingAsync(stopping)));
+        lock (_configuring)
+        {
+            var earlier = Cleanup;
+            Cleanup = Task.Run(() => FinishStoppingAsync(earlier, stopping));
+        }
         if (_system.IsAvailable) _postSystem(_system.Stop);
     }
 
-    private async Task FinishStoppingAsync(Task stopping)
+    private async Task FinishStoppingAsync(Task earlierCleanup, Task stopping)
     {
+        // One at a time: a clean-up that finds another busy leaves the files to it, and that one has listed its files already.
+        await earlierCleanup.ConfigureAwait(false);
         try { await stopping.ConfigureAwait(false); }
         catch (Exception ex) { Failures.Report("Voice: stop callouts", ex); }
         Phonon?.WorkFiles.Purge();

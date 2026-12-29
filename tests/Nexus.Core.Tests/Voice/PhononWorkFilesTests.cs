@@ -44,6 +44,22 @@ public sealed class PhononWorkFilesTests : IDisposable
     }
 
     [Fact]
+    public async Task Turning_callouts_off_during_the_start_up_clean_up_still_deletes_everything()
+    {
+        for (var i = 0; i < 50; i++)
+        {
+            Abandon();
+            var service = Service();
+            service.Configure(new VoiceSettings { Enabled = true });
+            var left = Abandon();
+
+            service.Configure(new VoiceSettings { Enabled = false });
+
+            await AssertCleanedAsync(service, left);
+        }
+    }
+
+    [Fact]
     public void Removing_the_voices_deletes_what_was_left()
     {
         var left = Abandon();
