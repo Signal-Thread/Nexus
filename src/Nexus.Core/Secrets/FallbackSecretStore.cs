@@ -63,11 +63,11 @@ internal sealed class FallbackSecretStore : ISecretStore
         Protection.Encrypted => _os!.Description,
         Protection.Unknown => $"secret storage could not be verified; check the file ({_path}) before retrying",
         _ => OperatingSystem.IsWindows()
-            ? $"an unencrypted file in your Windows user folder ({_path})"
+            ? $"an unencrypted file with a user-only Windows ACL ({_path})"
             : $"an unencrypted file that only your user account can read ({_path})",
     };
 
-    private Protection ProtectionState() => WithExclusive(() =>
+    private Protection ProtectionState() => WithExclusive(_ =>
         {
             var doc = Load(out var state);
             if (state != FileState.Usable || !TryRemoveInterruptedWrite()) return Protection.Unknown;
@@ -78,28 +78,30 @@ internal sealed class FallbackSecretStore : ISecretStore
     public SecretReadResult Read(string name, bool mayPrompt = false)
     {
         SecretStores.CheckName(name);
-        return WithExclusive(() =>
+        return WithExclusive(deadline =>
         {
             var doc = Load(out var state);
             // A damaged file could hold a newer value than the OS store. Do not trust either one until repaired.
             if (state != FileState.Usable || !TryRemoveInterruptedWrite()) return SecretReadResult.Unavailable(SecretOutcome.Failed);
             if (doc.Secrets.TryGetValue(name, out var value)) return SecretReadResult.Found(value);
 
-            var read = _os?.Read(name, mayPrompt) ?? SecretReadResult.Unavailable(SecretOutcome.NotAvailable);
+            var read = deadline.Remaining == TimeSpan.Zero ? SecretReadResult.Unavailable(SecretOutcome.Failed)
+                : _os is LibSecretStore libsecret ? libsecret.Read(name, mayPrompt, deadline)
+                : _os?.Read(name, mayPrompt) ?? SecretReadResult.Unavailable(SecretOutcome.NotAvailable);
             Note(read.Outcome);
             if (read.Status == SecretReadStatus.Found) return read;
             return read.Outcome == SecretOutcome.NotAvailable && !doc.InCredentialStore.Contains(name)
                 ? SecretReadResult.Absent
                 : read;
-        }, SecretReadResult.Unavailable(SecretOutcome.Failed));
+        }, SecretReadResult.Unavailable(SecretOutcome.Failed), mayPrompt);
     }
 
     /// <inheritdoc/>
     public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false)
     {
         SecretStores.CheckName(name);
-        ArgumentException.ThrowIfNullOrEmpty(value);
-        return WithExclusive(() =>
+        if (!SecretStores.CanStoreValue(value)) return SecretOutcome.Failed;
+        return WithExclusive(deadline =>
         {
             var doc = Load(out var state);
             // Refuse to replace an ambiguous document or claim success while an interrupted plaintext write remains.
@@ -111,7 +113,9 @@ internal sealed class FallbackSecretStore : ISecretStore
                 var newlyNoted = doc.InCredentialStore.Add(name);
                 if (newlyNoted && !TrySave(doc)) return SecretOutcome.Failed;
 
-                var outcome = _os.TryWrite(name, value, mayPrompt);
+                var outcome = deadline.Remaining == TimeSpan.Zero ? SecretOutcome.Failed
+                    : _os is LibSecretStore libsecret ? libsecret.TryWrite(name, value, mayPrompt, deadline)
+                    : _os.TryWrite(name, value, mayPrompt);
                 Note(outcome);
                 if (outcome == SecretOutcome.Ok)
                     // An older value left in the file would win over the new one, so that is a failure too.
@@ -128,14 +132,14 @@ internal sealed class FallbackSecretStore : ISecretStore
 
             doc.Secrets[name] = value;
             return TrySave(doc) ? SecretOutcome.Ok : SecretOutcome.Failed;
-        }, SecretOutcome.Failed);
+        }, SecretOutcome.Failed, mayPrompt);
     }
 
     /// <inheritdoc/>
     public SecretOutcome TryDelete(string name, bool mayPrompt = false)
     {
         SecretStores.CheckName(name);
-        return WithExclusive(() =>
+        return WithExclusive(deadline =>
         {
             var doc = Load(out var state);
             // Refuse to replace an ambiguous document or claim success while an interrupted plaintext write remains.
@@ -143,7 +147,9 @@ internal sealed class FallbackSecretStore : ISecretStore
 
             // The credential store first: were the newer value in the file removed and this then failed, the older
             // one would come back.
-            var outcome = _os?.TryDelete(name, mayPrompt) ?? SecretOutcome.NotAvailable;
+            var outcome = deadline.Remaining == TimeSpan.Zero ? SecretOutcome.Failed
+                : _os is LibSecretStore libsecret ? libsecret.TryDelete(name, mayPrompt, deadline)
+                : _os?.TryDelete(name, mayPrompt) ?? SecretOutcome.NotAvailable;
             Note(outcome);
             var noted = doc.InCredentialStore.Contains(name);
             var onlyInFile = !noted && (outcome == SecretOutcome.NotAvailable || doc.Secrets.ContainsKey(name));
@@ -151,25 +157,26 @@ internal sealed class FallbackSecretStore : ISecretStore
 
             var changed = doc.Secrets.Remove(name) | doc.InCredentialStore.Remove(name);
             return !changed || TrySave(doc) ? SecretOutcome.Ok : SecretOutcome.Failed;
-        }, SecretOutcome.Failed);
+        }, SecretOutcome.Failed, mayPrompt);
     }
 
     // A read may clean an abandoned temporary file, so it must not race a write in another
     // instance of the app. Hash the normalized path rather than exposing it in the mutex name.
-    private T WithExclusive<T>(Func<T> action, T failure)
+    private T WithExclusive<T>(Func<SecretDeadline, T> action, T failure, bool mayPrompt = false)
     {
+        var deadline = SecretDeadline.Start(mayPrompt);
         try
         {
             using var mutex = new Mutex(initiallyOwned: false, name: _mutexName);
             bool acquired;
-            try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+            try { acquired = mutex.WaitOne(deadline.Remaining); }
             catch (AbandonedMutexException) { acquired = true; }
             if (!acquired)
             {
                 Failures.Report(ReadArea, new TimeoutException("Secret storage is busy."));
                 return failure;
             }
-            try { return action(); }
+            try { return deadline.Remaining == TimeSpan.Zero ? failure : action(deadline); }
             finally { mutex.ReleaseMutex(); }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
@@ -186,6 +193,8 @@ internal sealed class FallbackSecretStore : ISecretStore
         state = FileState.Usable;
         try
         {
+            if (OperatingSystem.IsWindows() && !PrivateFile.HasWindowsPrivateAcl(_path))
+                throw new UnauthorizedAccessException("The fallback file does not have an owner-only ACL.");
             if (JsonSerializer.Deserialize<Document>(File.ReadAllText(_path)) is { Secrets: not null, InCredentialStore: not null } doc
                 && doc.Secrets.Values.All(value => !string.IsNullOrEmpty(value)) && doc.InCredentialStore.All(name => !string.IsNullOrEmpty(name)))
                 return doc;
@@ -193,7 +202,7 @@ internal sealed class FallbackSecretStore : ISecretStore
         catch (FileNotFoundException) { return new(); }
         catch (DirectoryNotFoundException) { return new(); }
         catch (JsonException) { /* reported below without the parser's message, which can quote the file */ }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
             Failures.Report(ReadArea, ex);
             state = FileState.Unreadable;
@@ -215,7 +224,7 @@ internal sealed class FallbackSecretStore : ISecretStore
             return true;
         }
         catch (DirectoryNotFoundException) { return true; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
             Failures.Report(WriteArea, ex);
             return false;
@@ -238,7 +247,7 @@ internal sealed class FallbackSecretStore : ISecretStore
         {
             return true;   // nothing to keep and nowhere it was kept
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
             Failures.Report(WriteArea, ex);
             return false;

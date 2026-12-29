@@ -8,7 +8,7 @@ namespace Nexus.Core.Secrets;
 /// </summary>
 /// <remarks>
 /// Names are constants of the app ("uex-app-token"): letters, digits, '.', '_' and '-'. A name is not secret.
-/// Without <c>mayPrompt</c> every call ends within a few seconds, whatever state the desktop is in. With it, the
+/// Without <c>mayPrompt</c> keyring waits are bounded to a few seconds, including competing calls. With it, the
 /// desktop may ask the user to unlock the keyring and the call waits for the answer (up to two minutes), so pass it
 /// only for something the user just asked for, and never on the UI thread.
 /// </remarks>
@@ -94,4 +94,22 @@ public sealed class SecretReadResult
 
     /// <summary>The status only, never the value.</summary>
     public override string ToString() => Status == SecretReadStatus.Unavailable ? $"{Status} ({Outcome})" : Status.ToString();
+}
+
+/// <summary>A shared wall-clock budget for a fallback operation and any nested native keyring call.</summary>
+internal readonly struct SecretDeadline(TimeSpan limit)
+{
+    private readonly long _start = System.Diagnostics.Stopwatch.GetTimestamp();
+
+    public static SecretDeadline Start(bool mayPrompt)
+        => new(mayPrompt ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(5));
+
+    public TimeSpan Remaining
+    {
+        get
+        {
+            var remaining = limit - System.Diagnostics.Stopwatch.GetElapsedTime(_start);
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }
+    }
 }

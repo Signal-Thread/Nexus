@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Nexus.Core.Telemetry;
 
 namespace Nexus.Core.Secrets;
 
@@ -33,6 +34,15 @@ public static partial class SecretStores
         ArgumentNullException.ThrowIfNull(name);
         if (!SafeName().IsMatch(name))
             throw new ArgumentException("A secret's name may only contain letters, digits, '.', '_' and '-'.", nameof(name));
+    }
+
+    /// <summary>All stores accept text, not binary values; reject embedded NULs before native calls.</summary>
+    internal static bool CanStoreValue(string value)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(value);
+        if (!value.Contains('\0')) return true;
+        Failures.Report("Secrets: invalid value", new InvalidDataException("The credential contains an unsupported character."));
+        return false;
     }
 
     [GeneratedRegex(@"\A[A-Za-z0-9._-]{1,100}\z", RegexOptions.CultureInvariant)]

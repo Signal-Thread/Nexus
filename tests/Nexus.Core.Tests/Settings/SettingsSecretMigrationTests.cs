@@ -321,6 +321,8 @@ public sealed class SettingsSecretMigrationTests : IDisposable
         File.WriteAllText(SettingsPath, """{"InstallId":"abc"}""");
         WriteOld(BackupPath, "older");
         WriteOld(SettingsPath + ".corrupt-1", "x");
+        _secrets.Values["token"] = Token;
+        _secrets.Values["passphrase"] = Phrase;
         using (new FileStream(BackupPath, FileMode.Open, FileAccess.Read, FileShare.None))
             Assert.Equal(StaleCopyCleanup.Incomplete, Start().Result.StaleCopies);
 
@@ -328,4 +330,45 @@ public sealed class SettingsSecretMigrationTests : IDisposable
         Assert.True(Start().Result.IsComplete);
         Assert.Empty(FilesWithSecrets);
     }
+
+    [Fact]
+    public void Corrupt_primary_without_a_backup_keeps_its_only_credential_copy_across_restarts()
+    {
+        var corrupt = $$"""{"Online":{"Token":"{{Token}}"},""";
+        File.WriteAllText(SettingsPath, corrupt);
+
+        Assert.Equal(StaleCopyCleanup.Incomplete, Start().Result.StaleCopies);
+        var quarantine = Assert.Single(Directory.GetFiles(_root, "settings.json.corrupt-*"));
+        Assert.Equal(corrupt, File.ReadAllText(quarantine));
+        Assert.Empty(_secrets.Values);
+
+        // A clean primary now exists, but is not evidence that the old credential was secured.
+        Assert.Equal(StaleCopyCleanup.Incomplete, Start().Result.StaleCopies);
+        Assert.Equal(corrupt, File.ReadAllText(quarantine));
+
+        _secrets.Values["token"] = "new-protected-token";
+        Assert.True(Start().Result.IsComplete);
+        Assert.False(File.Exists(quarantine));
+    }
+
+    [Fact]
+    public void Unreadable_quarantine_marks_cleanup_incomplete_and_does_not_block_other_copies()
+    {
+        File.WriteAllText(SettingsPath, """{"InstallId":"abc"}""");
+        var locked = SettingsPath + ".corrupt-locked";
+        var another = SettingsPath + ".corrupt-other";
+        WriteOld(locked, "older");
+        WriteOld(another, "older");
+        _secrets.Values["token"] = Token;
+        _secrets.Values["passphrase"] = Phrase;
+        using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal(StaleCopyCleanup.Incomplete, Start().Result.StaleCopies);
+            Assert.True(File.Exists(locked));
+            Assert.False(File.Exists(another));
+        }
+        Assert.True(Start().Result.IsComplete);
+        Assert.Empty(FilesWithSecrets);
+    }
+
 }

@@ -1,3 +1,6 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Nexus.Core.Settings;
 using Nexus.Core.Secrets;
 using Nexus.Core.Telemetry;
 
@@ -57,6 +60,65 @@ public sealed class FallbackSecretStoreTests : IDisposable
         Store(withOs: false).TryWrite(Name, Value);
 
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(FilePath));
+    }
+
+    [Fact]
+    public void Windows_fallback_uses_an_owner_only_DACL_even_in_a_shared_directory()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Windows ACLs.");
+            return;
+        }
+        var folder = Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var directoryAcl = folder.GetAccessControl();
+        directoryAcl.AddAccessRule(new FileSystemAccessRule(everyone, FileSystemRights.ReadAndExecute,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        folder.SetAccessControl(directoryAcl);
+
+        var store = Store(withOs: false);
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, Value));
+        Assert.True(PrivateFile.HasWindowsPrivateAcl(FilePath));
+        Assert.Equal(Value, store.Read(Name).Value);
+        Assert.Contains("user-only Windows ACL", store.Description);
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, "replacement"));
+        Assert.True(PrivateFile.HasWindowsPrivateAcl(FilePath));
+        Assert.Equal("replacement", store.Read(Name).Value);
+    }
+
+    [Fact]
+    public void Windows_existing_fallback_with_public_ACL_is_unavailable_not_silently_replaced()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Windows ACLs.");
+            return;
+        }
+        Assert.Equal(SecretOutcome.Ok, Store(withOs: false).TryWrite(Name, Value));
+        var file = new FileInfo(FilePath);
+        var acl = file.GetAccessControl();
+        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+            FileSystemRights.Read, AccessControlType.Allow));
+        file.SetAccessControl(acl);
+        var original = File.ReadAllBytes(FilePath);
+
+        var store = Store();
+        Assert.False(store.IsEncrypted);
+        Assert.Equal(SecretReadStatus.Unavailable, store.Read(Name).Status);
+        Assert.Equal(SecretOutcome.Failed, store.TryWrite(Name, "replacement"));
+        Assert.Equal(SecretOutcome.Failed, store.TryDelete(Name));
+        Assert.Equal(original, File.ReadAllBytes(FilePath));
+    }
+
+    [Fact]
+    public void Embedded_NUL_does_not_reach_the_store_or_replace_a_valid_value()
+    {
+        var store = Store();
+        Assert.Equal(SecretOutcome.Ok, store.TryWrite(Name, Value));
+        Assert.Equal(SecretOutcome.Failed, store.TryWrite(Name, "made-up\0truncated"));
+        Assert.Equal(Value, store.Read(Name).Value);
+        Assert.Equal(1, _os.Writes);
     }
 
     [Fact]
@@ -189,7 +251,8 @@ public sealed class FallbackSecretStoreTests : IDisposable
     public void A_damaged_file_is_unavailable_and_never_destroyed_by_a_single_key_operation()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        var damaged = $$"""{"Secrets":{"{{Name}}":"{{Value}}","other":"made-up-value-2" """;
+        Assert.Equal(SecretOutcome.Ok, Store(withOs: false).TryWrite(Name, Value));
+        var damaged = $"""{"Secrets":{"{{Name}}":"{{Value}}","other":"made-up-value-2" """;
         File.WriteAllText(FilePath, damaged);
         _os.Values[Name] = "older-protected-value";
         var reported = new List<string>();
@@ -298,6 +361,34 @@ public sealed class FallbackSecretStoreTests : IDisposable
             Assert.Equal(SecretOutcome.Ok, await second);
             Assert.Equal(Value, Store().Read(Name).Value);
             Assert.Equal("second-value", Store().Read("other").Value);
+        }
+        finally { release.Set(); await first; }
+    }
+
+    [Fact]
+    public async Task Quiet_read_times_out_while_another_instance_is_prompting()
+    {
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var cancellation = TestContext.Current.CancellationToken;
+        _os.OnWrite = _ =>
+        {
+            entered.Set();
+            return release.Wait(TimeSpan.FromSeconds(20), cancellation) ? SecretOutcome.Ok : SecretOutcome.Failed;
+        };
+        var first = Task.Run(() => Store().TryWrite(Name, Value, mayPrompt: true), cancellation);
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5), cancellation));
+            var read = await Task.Run(() =>
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var result = Store().Read(Name, mayPrompt: false);
+                return (Result: result, Elapsed: watch.Elapsed);
+            }, cancellation);
+            Assert.Equal(SecretReadStatus.Unavailable, read.Result.Status);
+            Assert.Equal(SecretOutcome.Failed, read.Result.Outcome);
+            Assert.True(read.Elapsed < TimeSpan.FromSeconds(9));
         }
         finally { release.Set(); await first; }
     }

@@ -66,15 +66,17 @@ public abstract partial class SettingsFileStore
     /// <remarks>
     /// <para><b>.bak</b> is what the next start falls back on, so it is replaced by a copy of the current settings rather
     /// than deleted.</para>
-    /// <para><b>.corrupt-*</b> cannot be parsed, so a secret cannot be cut out of it with certainty. One in which a
-    /// secret's property name appears with anything but an empty value is deleted, and what else could have been
-    /// recovered from it goes too. One that never mentions them is kept; if the damage hit the name itself, a value
-    /// could remain there.</para>
+    /// <para><b>.corrupt-*</b> cannot reliably be parsed. A possibly secret-bearing copy is kept unless its named
+    /// credentials are verified in the destination store. The public cleanup method has no store to verify, so it
+    /// never removes such a copy. Copies that do not mention secrets are kept for recovery.</para>
     /// <para><b>.tmp</b> and <b>.migrating</b> are only there after a crash, and are deleted.</para>
     /// <para>Copies the app did not make (backup software, a synced folder, the free space of the disk) are out of
     /// reach. A user who worries about those has to replace the key where it was issued.</para>
     /// </remarks>
     public StaleCopyCleanup ScrubStaleCopies(IReadOnlyCollection<string> secretPaths)
+        => ScrubStaleCopies(secretPaths, _ => false);
+
+    private StaleCopyCleanup ScrubStaleCopies(IReadOnlyCollection<string> secretPaths, Func<string, bool> isSecured)
     {
         ArgumentNullException.ThrowIfNull(secretPaths);
         lock (_writeGate)
@@ -100,13 +102,33 @@ public abstract partial class SettingsFileStore
             });
             foreach (var leftover in new[] { _path + PrivateFile.TempSuffix, BackupPath + PrivateFile.TempSuffix, _path + ".migrating" })
                 clean &= Scrub(() => File.Delete(leftover));
-            clean &= Scrub(() =>
+            // Do not use clean &= Scrub(...) if the callback also updates clean: compound
+            // assignment captures the old value and can overwrite a nested failure.
+            var quarantineScanClean = Scrub(() =>
             {
                 var full = System.IO.Path.GetFullPath(_path);
                 var pattern = System.IO.Path.GetFileName(full) + ".corrupt-*";
                 foreach (var damaged in Directory.GetFiles(System.IO.Path.GetDirectoryName(full)!, pattern))
-                    clean &= Scrub(() => { if (MayMentionSecret(File.ReadAllText(damaged), secretPaths)) File.Delete(damaged); });
+                {
+                    var copyClean = Scrub(() =>
+                    {
+                        var contents = File.ReadAllText(damaged);
+                        var mentioned = secretPaths.Where(path => MayMentionSecret(contents, [path])).ToArray();
+                        if (mentioned.Length == 0) return;
+                        if (mentioned.All(isSecured))
+                        {
+                            File.Delete(damaged);
+                            return;
+                        }
+                        // This may be the only recoverable copy, even if defaults were saved as a
+                        // new primary on an earlier run. Keep it until the credentials are secured.
+                        clean = false;
+                        Failures.Report(ScrubArea, new InvalidDataException("A damaged settings copy may contain a credential not yet verified in the secret store. It was kept for recovery."));
+                    });
+                    clean &= copyClean;
+                }
             });
+            clean &= quarantineScanClean;
             return clean ? StaleCopyCleanup.Clean : StaleCopyCleanup.Incomplete;
         }
     }
@@ -227,7 +249,18 @@ public abstract partial class SettingsFileStore
             if (moved.Count > 0 && !TrySave(settings))
                 foreach (var secret in moved) pending[secret.Name] = SecretOutcome.Ok;
 
-            return new(pending, ScrubStaleCopies([.. legacy.Select(secret => secret.JsonPath)]));
+            var verified = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            bool IsSecured(string path)
+            {
+                if (verified.TryGetValue(path, out var present)) return present;
+                // Only the destination store can establish that a quarantined credential has a
+                // current usable replacement. Cache each probe for this cleanup, not across runs.
+                present = legacy.Where(secret => secret.JsonPath.Equals(path, StringComparison.OrdinalIgnoreCase))
+                    .All(secret => secrets.Read(secret.Name, mayPrompt).Status == SecretReadStatus.Found);
+                verified[path] = present;
+                return present;
+            }
+            return new(pending, ScrubStaleCopies([.. legacy.Select(secret => secret.JsonPath)], IsSecured));
         }
     }
 

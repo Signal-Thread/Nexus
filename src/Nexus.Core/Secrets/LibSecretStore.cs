@@ -15,8 +15,6 @@ namespace Nexus.Core.Secrets;
 /// </remarks>
 internal sealed class LibSecretStore(string app) : ISecretStore
 {
-    private static readonly TimeSpan QuietLimit = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan PromptLimit = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CancelGrace = TimeSpan.FromSeconds(1);
 
     // Hold exactly one process-lifetime reference to each library and cache the function pointers
@@ -67,9 +65,12 @@ internal sealed class LibSecretStore(string app) : ISecretStore
 
     /// <inheritdoc/>
     public SecretReadResult Read(string name, bool mayPrompt = false)
+        => Read(name, mayPrompt, SecretDeadline.Start(mayPrompt));
+
+    internal SecretReadResult Read(string name, bool mayPrompt, SecretDeadline deadline)
     {
         string? value = null;
-        var outcome = Run("Secrets: read from the keyring", mayPrompt, call =>
+        var outcome = Run("Secrets: read from the keyring", deadline, call =>
         {
             value = call.Find(app, name, mayPrompt);
             // Some keyrings (KeePassXC) list nothing while locked, so "nothing found" only counts when unlocked.
@@ -82,25 +83,43 @@ internal sealed class LibSecretStore(string app) : ISecretStore
 
     /// <inheritdoc/>
     public SecretOutcome TryWrite(string name, string value, bool mayPrompt = false)
-        => Run("Secrets: save to the keyring", mayPrompt, call =>
+        => TryWrite(name, value, mayPrompt, SecretDeadline.Start(mayPrompt));
+
+    internal SecretOutcome TryWrite(string name, string value, bool mayPrompt, SecretDeadline deadline)
+    {
+        if (!SecretStores.CanStoreValue(value)) return SecretOutcome.Failed;
+        return Run("Secrets: save to the keyring", deadline, call =>
         {
             call.Unlock(mayPrompt, missingIsLocked: true);
             call.Store(app, name, value);
         });
+    }
 
     /// <inheritdoc/>
     public SecretOutcome TryDelete(string name, bool mayPrompt = false)
-        => Run("Secrets: delete from the keyring", mayPrompt, call =>
+        => TryDelete(name, mayPrompt, SecretDeadline.Start(mayPrompt));
+
+    internal SecretOutcome TryDelete(string name, bool mayPrompt, SecretDeadline deadline)
+        => Run("Secrets: delete from the keyring", deadline, call =>
         {
             call.Unlock(mayPrompt, missingIsLocked: false);
             call.Clear(app, name);
         });
 
-    private SecretOutcome Run(string area, bool mayPrompt, Action<Call> action)
+    private SecretOutcome Run(string area, SecretDeadline deadline, Action<Call> action)
     {
-        if (Native.Value is null || !HasSessionBus()) return SecretOutcome.NotAvailable;
-        lock (_gate)
+        SecretOutcome TimedOut()
         {
+            Failures.Report(area, new TimeoutException("The keyring did not answer in time."));
+            return SecretOutcome.Failed;
+        }
+
+        if (deadline.Remaining == TimeSpan.Zero) return TimedOut();
+        if (Native.Value is null || !HasSessionBus()) return SecretOutcome.NotAvailable;
+        if (!Monitor.TryEnter(_gate, deadline.Remaining)) return TimedOut();
+        try
+        {
+            if (deadline.Remaining == TimeSpan.Zero) return TimedOut();
             if (_running is { IsAlive: true }) return SecretOutcome.Failed;   // an earlier call never came back; reported then
 
             var outcome = SecretOutcome.Failed;
@@ -121,11 +140,15 @@ internal sealed class LibSecretStore(string app) : ISecretStore
             }) { IsBackground = true, Name = "Keyring" };
             _running.Start();
 
-            var finished = _running.Join(mayPrompt ? PromptLimit : QuietLimit);
+            // The time spent waiting on the fallback mutex and this gate is part of the same
+            // deadline. Reserve cancellation grace within the remaining budget, not on top of it.
+            var remaining = deadline.Remaining;
+            var grace = remaining > CancelGrace ? CancelGrace : TimeSpan.Zero;
+            var finished = _running.Join(remaining - grace);
             if (!finished)
             {
                 g_cancellable_cancel(cancellable);   // also takes down an unlock prompt
-                finished = _running.Join(CancelGrace);
+                finished = _running.Join(deadline.Remaining);
             }
             g_object_unref(cancellable);
 
@@ -137,6 +160,7 @@ internal sealed class LibSecretStore(string app) : ISecretStore
                 Failures.Report(area, problem, problem is KeyringException ? FailureKind.Environmental : null);
             return result;
         }
+        finally { Monitor.Exit(_gate); }
     }
 
     /// <summary>Without this check GLib would try to start a session bus itself, which can take long or leave a process behind.</summary>

@@ -1,8 +1,12 @@
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
+
 namespace Nexus.Core.Settings;
 
 /// <summary>
-/// Files only the user may read. On Unix that is the file mode (the default umask would let other accounts read them);
-/// on Windows the per-user folder's ACL already does it, so nothing is set there.
+/// Files only the user may read. On Unix use an owner-only mode; on Windows set an explicit protected DACL
+/// when creating the file, even if the caller chose a shared or broadly accessible parent directory.
 /// </summary>
 internal static class PrivateFile
 {
@@ -41,9 +45,38 @@ internal static class PrivateFile
     public static FileStream CreateNew(string path)
     {
         File.Delete(path);   // CreateNew, so the mode is ours and not that of a file already there
-        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
-        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = OwnerFile;
-        return new FileStream(path, options);
+        if (OperatingSystem.IsWindows()) return CreateWindowsPrivateFile(path);
+        return new FileStream(path, new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, UnixCreateMode = OwnerFile,
+        });
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static FileStream CreateWindowsPrivateFile(string path)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new UnauthorizedAccessException("The current Windows user could not be identified.");
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.SetOwner(user);
+        security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow));
+        // Set the DACL as part of creation, not after any credential bytes become visible.
+        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write | FileSystemRights.ReadPermissions,
+            FileShare.None, 4096, FileOptions.None, security);
+    }
+
+    /// <summary>Verify an existing Windows fallback file before trusting it or describing it as private.</summary>
+    [SupportedOSPlatform("windows")]
+    public static bool HasWindowsPrivateAcl(string path)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new UnauthorizedAccessException("The current Windows user could not be identified.");
+        var security = new FileInfo(path).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+        return security.AreAccessRulesProtected && user.Equals(security.GetOwner(typeof(SecurityIdentifier)))
+            && security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+                .OfType<FileSystemAccessRule>()
+                .All(rule => rule.AccessControlType != AccessControlType.Allow || user.Equals(rule.IdentityReference));
     }
 
     /// <summary>Creates a folder owner-only; one that exists keeps its mode, since it may be shared.</summary>
