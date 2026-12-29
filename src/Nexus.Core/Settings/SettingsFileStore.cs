@@ -15,6 +15,7 @@ public abstract partial class SettingsFileStore
 
     private const string LoadArea = "Settings: load";
     private const string SaveArea = "Settings: save";
+    private const string QuarantineArea = "Settings: set a damaged file aside";
 
     private readonly string _path;
 
@@ -95,7 +96,8 @@ public abstract partial class SettingsFileStore
     /// </summary>
     private volatile bool _primaryUnreadable;
 
-    // A backup is useful for preferences but cannot establish that a credential is still current.
+    // A backup is useful for preferences but cannot establish that a credential is still current. Also true when an
+    // earlier session loaded a backup and saved it before the secrets were settled.
     private bool _loadedFromBackup;
     private bool _backupRecoveryPending;
     private IReadOnlyCollection<string> _backupRecoveryNames = [];
@@ -127,7 +129,11 @@ public abstract partial class SettingsFileStore
         try
         {
             var parsed = JsonSerializer.Deserialize<TSettings>(ReadAllTextWithRetry(_path));
-            if (parsed is not null) return parsed;
+            if (parsed is not null)
+            {
+                _loadedFromBackup = parsed.RecoveredFromBackup;
+                return parsed;
+            }
             // "null" is valid JSON but not a settings document: treat like any other damage.
             QuarantineDamagedFile(new JsonException("the file held JSON null"));
         }
@@ -161,6 +167,15 @@ public abstract partial class SettingsFileStore
             }
             return restored;
         }
+        catch (JsonException ex)
+        {
+            Failures.Report(LoadArea, ex);
+            // The defaults are next. It may be well-formed JSON all the same, which the later clean-up of old copies
+            // would replace, so set it aside now.
+            try { if (!_primaryUnreadable) QuarantineBackup(); }
+            catch (Exception move) when (move is IOException or UnauthorizedAccessException) { Failures.Report(QuarantineArea, move); }
+            return null;
+        }
         catch (Exception ex) { Failures.Report(LoadArea, ex); return null; }
     }
 
@@ -177,7 +192,7 @@ public abstract partial class SettingsFileStore
         }
         catch (Exception ex)
         {
-            Failures.Report("Settings: set a damaged file aside", ex);
+            Failures.Report(QuarantineArea, ex);
         }
     }
 
@@ -258,6 +273,7 @@ public abstract partial class SettingsFileStore
                 // Write the whole document to a sibling temp file, then swap it in, so a crash or power
                 // loss mid-write leaves the previous settings intact instead of a truncated file (which
                 // would lose everything the app keeps there, keys and tokens included).
+                settings.RecoveredFromBackup = _loadedFromBackup;
                 tmp = _path + PrivateFile.TempSuffix;
                 using (var fs = PrivateFile.CreateNew(tmp))
                 {
